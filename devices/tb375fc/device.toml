@@ -1,0 +1,16 @@
+# Model and compatible from mt6897-lenovo-tb375fc.dts.
+codename = "tb375fc"
+model = "Lenovo Xiaoxin Pad Pro 12.7 (2025)"
+chassis = "tablet"
+soc = "mt6897"
+dtb = "mediatek/mt6897-lenovo-tb375fc-denial-mobile.dtb"
+
+[display]
+# Dual DSI, Tianma panel. Modes from panel-novatek-nt36532.c.
+panel = "lenovo,tb375fc-tianma-nt36532"
+resolution = [2944, 1840]
+refresh_hz = [30, 60, 120, 144]
+
+[touch]
+# Novatek NT36532 touch and pen on SPI2 in mt6897-lenovo-tab-pro.dtsi.
+controller = "novatek,nt36532"

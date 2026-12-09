@@ -1,0 +1,73 @@
+#!/bin/busybox sh
+# Phonewave init passes /newroot/usr/lib/modules/$release and the boot slot.
+set -eu
+umask 077
+mods=$1
+base=$(mktemp -d /run/tb375fc-wifi.XXXXXX)
+mnt=$base/nvdata
+stage=$base/firmware
+name=tb375fc-wifi-nvram.bin
+mounted=false
+cleanup() {
+    if "$mounted"; then umount "$mnt" || return 1; fi
+    rm -rf "$base"
+}
+trap cleanup EXIT
+mkdir "$mnt" "$stage"
+
+stage_file() {
+    [ -f "$1" ] && [ ! -L "$1" ] && [ "$(stat -c %s "$1")" = 6146 ] &&
+        cp "$1" "$stage/$name" && chmod 0600 "$stage/$name" &&
+        od -An -v -tu1 "$stage/$name" | awk -f "$mods/libexec/validate.awk"
+}
+
+dev=
+for entry in /sys/class/block/*/uevent; do
+    grep -qx 'PARTNAME=nvdata' "$entry" || continue
+    grep -qx 'DEVTYPE=partition' "$entry" || continue
+    part=$(readlink -f "${entry%/uevent}")
+    parent=$part
+    while [ "$parent" != / ]; do
+        compat=$parent/of_node/compatible
+        if [ -r "$compat" ] && tr '\000' '\n' <"$compat" | grep -Fxq mediatek,mt8183-ufshci; then
+            break
+        fi
+        parent=${parent%/*}
+        [ -n "$parent" ] || parent=/
+    done
+    [ "$parent" != / ] || continue
+    if [ -n "$dev" ]; then dev=; break; fi
+    dev=/dev/${part##*/}
+done
+
+origin=
+if [ -b "$dev" ] && mount -t ext4 -o ro,noload,nodev,nosuid,noexec "$dev" "$mnt"; then
+    mounted=true
+    if [ ! -L "$mnt/APCFG" ] && [ ! -L "$mnt/APCFG/APRDEB" ] &&
+        stage_file "$mnt/APCFG/APRDEB/WIFI"; then origin=nvdata; fi
+    umount "$mnt"
+    mounted=false
+fi
+
+# Installing this root-only file is the owner's explicit local opt-in.
+localdir=/newroot/etc/tb375fc/factory
+trusted_dir() {
+    [ -d "$1" ] && [ ! -L "$1" ] && [ "$(stat -c %u "$1")" = 0 ] &&
+        [ $((0$(stat -c %a "$1") & 022)) -eq 0 ]
+}
+if [ -z "$origin" ] && trusted_dir /newroot/etc && trusted_dir /newroot/etc/tb375fc &&
+    trusted_dir "$localdir" && [ -f "$localdir/WIFI" ] &&
+    [ "$(stat -c '%u:%a' "$localdir/WIFI")" = 0:600 ] && stage_file "$localdir/WIFI"; then
+    origin=local
+fi
+if [ -z "$origin" ]; then
+    echo "tb375fc-wifi: no valid factory WIFI; continuing without Wi-Fi" >/dev/kmsg
+    exit 0
+fi
+
+# Bind a private tmpfs directory onto the empty EROFS directory. Unlinking
+# its files would affect both views, so keep the source in /run on success.
+mount -o bind "$stage" "$mods/firmware/mediatek"
+trap - EXIT
+rmdir "$mnt"
+echo "tb375fc-wifi: provisioned from $origin" >/dev/kmsg

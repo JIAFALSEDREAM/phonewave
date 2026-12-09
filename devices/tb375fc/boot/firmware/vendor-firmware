@@ -1,0 +1,19 @@
+#!/bin/busybox sh
+# Phonewave moves /run to the installed root immediately before switch_root.
+set -eu
+umask 077
+manifest=$1
+factory=/newroot/etc/tb375fc/factory
+for dir in /newroot/etc /newroot/etc/tb375fc "$factory" "$factory/vendor"; do
+    [ -d "$dir" ] && [ ! -L "$dir" ] && [ "$(stat -c %u "$dir")" = 0 ] &&
+        [ $((0$(stat -c %a "$dir") & 022)) -eq 0 ] || exit 1
+done
+tmp=$(mktemp -d /run/tb375fc-vendor.XXXXXX)
+trap 'rm -rf "$tmp"' EXIT
+while read -r hash name; do
+    file=$factory/vendor/$name
+    [ -f "$file" ] && [ ! -L "$file" ] && [ "$(stat -c '%u:%a' "$file")" = 0:600 ] || exit 1
+    cp "$file" "$tmp/$name"
+done < "$manifest"
+(cd "$tmp" && sha256sum -c "$manifest") || exit 1
+mv "$tmp" /run/tb375fc-vendor

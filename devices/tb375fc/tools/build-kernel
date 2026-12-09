@@ -1,0 +1,24 @@
+#!/bin/bash
+# Build the TB375FC kernel for Phonewave's external init_boot.
+set -euo pipefail
+if (( $# != 1 )); then
+    echo "usage: KERNEL_SRC=/path/to/linux-perpetua $0 OBJECT_DIR" >&2
+    exit 2
+fi
+
+out=$(realpath -m "$1")
+kernel=$(realpath -e "${KERNEL_SRC:?path to the TB375FC linux-perpetua checkout}")
+export ARCH=arm64 LLVM="${LLVM:--19}" LOCALVERSION=-tb375fc-mobile
+export KBUILD_BUILD_VERSION=1 KBUILD_BUILD_USER=perpetua KBUILD_BUILD_HOST=tb375fc
+export KBUILD_BUILD_TIMESTAMP='2026-12-02 00:00:00 UTC'
+cd "$kernel"
+devices/config tb375fc "$out"
+scripts/config --file "$out/.config" \
+    --set-str BUILTIN_DTB_NAME mediatek/mt6897-lenovo-tb375fc-denial-mobile \
+    --set-str INITRAMFS_SOURCE "" --set-str EXTRA_FIRMWARE "" -d LOCALVERSION_AUTO
+make O="$out" olddefconfig
+grep -Fxq 'CONFIG_INITRAMFS_SOURCE=""' "$out/.config"
+grep -Fxq 'CONFIG_EXTRA_FIRMWARE=""' "$out/.config"
+grep -Fxq 'CONFIG_BUILTIN_DTB_NAME="mediatek/mt6897-lenovo-tb375fc-denial-mobile"' "$out/.config"
+grep -Fxq 'CONFIG_BLK_DEV_INITRD=y' "$out/.config"
+make -j"${JOBS:-8}" O="$out" Image modules dtbs

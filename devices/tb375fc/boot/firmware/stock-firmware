@@ -1,0 +1,6 @@
+#!/bin/busybox sh
+set -eu
+if ! "$1/libexec/vendor-firmware" "$1/libexec/vendor.sha256"; then
+    echo "tb375fc: stock 082 companion missing or invalid; touch and speaker firmware unavailable" >/dev/kmsg
+fi
+exec "$1/libexec/wifi-firmware" "$@"
