@@ -1,0 +1,16 @@
+#!/bin/bash
+# Copy just the three stock 082 files into a new operator-private directory.
+set -euo pipefail
+umask 077
+here=$(dirname "$(realpath "$0")")
+manifest=$here/../boot/firmware/vendor.sha256
+stock=$(realpath "${1:?extracted stock vendor/firmware directory}")
+out=$(realpath -m "${2:?new private vendor directory}")
+tmp=$(mktemp -d "$(dirname "$out")/.vendor.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+while read -r hash name; do
+    install -m600 "$stock/$name" "$tmp/$name"
+done < "$manifest"
+(cd "$tmp" && sha256sum -c "$manifest")
+mkdir "$out"
+mv "$tmp"/* "$out/"

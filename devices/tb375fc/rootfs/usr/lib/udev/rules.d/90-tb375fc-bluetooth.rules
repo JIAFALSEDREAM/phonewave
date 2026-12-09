@@ -1,0 +1,1 @@
+ACTION=="add", SUBSYSTEM=="bluetooth", KERNEL=="hci[0-9]*", DRIVERS=="btmtkbeif", TAG+="systemd", ENV{SYSTEMD_WANTS}+="tb375fc-bluetooth@%k.service"

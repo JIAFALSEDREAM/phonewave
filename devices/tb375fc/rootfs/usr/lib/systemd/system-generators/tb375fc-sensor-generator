@@ -1,0 +1,7 @@
+#!/bin/sh
+# steinerd 2026.11.11.r7 speaks Qualcomm SSC over QRTR. This MediaTek
+# board has no such endpoint, even if the generic kernel loads qrtr.ko.
+compatible=/sys/firmware/devicetree/base/compatible
+[ -r "$compatible" ] || exit 0
+grep -Fzxq 'lenovo,tb375fc' "$compatible" || exit 0
+ln -sf /dev/null "$1/steinerd.service"

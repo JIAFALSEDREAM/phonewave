@@ -1,0 +1,1 @@
+ACTION=="add", SUBSYSTEM=="block", ENV{DEVTYPE}=="partition", ENV{PARTNAME}=="nvdata|persist", TAG+="systemd", ENV{SYSTEMD_WANTS}+="tb375fc-factory-unit@%k.service"

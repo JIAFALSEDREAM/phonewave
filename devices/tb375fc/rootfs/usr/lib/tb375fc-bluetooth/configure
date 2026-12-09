@@ -1,0 +1,59 @@
+#!/usr/bin/python
+import re
+import socket
+import subprocess
+import sys
+from pathlib import Path
+
+
+def factory_address(path):
+    address = path.read_text(encoding="ascii").strip().upper()
+    if not re.fullmatch(r"(?:[0-9A-F]{2}:){5}[0-9A-F]{2}", address) or address in (
+        "00:00:00:00:00:00", "FF:FF:FF:FF:FF:FF"
+    ):
+        raise ValueError("invalid factory Bluetooth address")
+    return address
+
+
+def configure(name, sysfs, address_path):
+    if not re.fullmatch(r"hci[0-9]+", name):
+        raise ValueError("invalid HCI instance")
+    driver = (sysfs / name / "device/driver").resolve(strict=True)
+    if driver.name != "btmtkbeif":
+        return
+    address = factory_address(address_path)
+    # BlueZ's shell client exits on stdin EOF. Keep its pollable peer open.
+    stdin, peer = socket.socketpair()
+    with stdin, peer:
+        def mgmt(*args):
+            return subprocess.run(
+                ["btmgmt", "--index", name[3:], *args], stdin=stdin,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=6,
+                text=True, check=False,
+            )
+
+        def configured():
+            result = mgmt("info")
+            return result.returncode == 0 and re.search(
+                rf"\baddr\s+{re.escape(address)}\b", result.stdout, re.I
+            )
+
+        if not configured():
+            mgmt("public-addr", address)
+            if not configured():
+                raise RuntimeError("factory address not yet configured")
+    adapter = ["org.bluez", "/org/bluez/" + name, "org.bluez.Adapter1", "Powered"]
+    subprocess.run(["busctl", "--system", "set-property", *adapter, "b", "true"],
+                   check=True, timeout=10)
+    powered = subprocess.check_output(["busctl", "--system", "get-property", *adapter],
+                                      text=True, timeout=10)
+    if powered.strip() != "b true":
+        raise RuntimeError("controller has not powered on")
+
+
+if __name__ == "__main__":
+    try:
+        configure(sys.argv[1], Path("/sys/class/bluetooth"), Path("/etc/tb375fc/bluetooth-address"))
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        # Command arguments and management output can contain the unit address.
+        sys.exit(f"Bluetooth setup failed ({type(exc).__name__})")

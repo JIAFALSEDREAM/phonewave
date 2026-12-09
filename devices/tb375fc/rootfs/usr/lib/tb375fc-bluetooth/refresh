@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+[ -d /run/systemd/system ] || exit 0
+systemctl daemon-reload
+[ -f /etc/tb375fc/bluetooth-address ] || exit 0
+systemctl stop radio-addr-bluetooth.service
+systemctl reset-failed radio-addr-bluetooth.service || :
+udevadm control --reload
+for dev in /sys/class/bluetooth/hci*; do
+    [ -d "$dev" ] || continue
+    [ "$(basename "$(readlink -f "$dev/device/driver")")" = btmtkbeif ] || continue
+    systemctl --no-block restart "tb375fc-bluetooth@${dev##*/}.service"
+done

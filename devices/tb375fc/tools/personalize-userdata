@@ -1,0 +1,50 @@
+#!/bin/bash
+# Produce a new target-private Android sparse image on the operator PC.
+set -euo pipefail
+umask 077
+export LC_ALL=C
+here=$(dirname "$(realpath "$0")")
+manifest=$here/../boot/firmware/vendor.sha256
+common=$(realpath -e "${1:?verified common userdata.img}")
+stock=$(realpath -e "${2:?extracted stock vendor/firmware}")
+out=$(realpath -m "${3:?new target-private output directory}")
+mkdir "$out"
+work=$(mktemp -d "$out/.work.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+"$here/prepare-companion" "$stock" vendor
+simg2img "$common" root.ext4
+factory=/etc/tb375fc/factory
+for dir in /etc /etc/tb375fc "$factory" "$factory/vendor"; do
+    info=$(debugfs -R "stat $dir" root.ext4 2>&1)
+    if [[ $info == *'File not found by ext2_lookup'* && $dir != /etc ]]; then
+        debugfs -w -R "mkdir $dir" root.ext4
+        debugfs -w -R "set_inode_field $dir mode 040700" root.ext4
+        info=$(debugfs -R "stat $dir" root.ext4 2>&1)
+    elif [[ $dir == "$factory/vendor" ]]; then
+        echo "Expected a fresh common image without $dir" >&2
+        exit 1
+    fi
+    [[ $info =~ Type:[[:space:]]+directory[[:space:]]+Mode:[[:space:]]+([0-7]+) ]]
+    (( (8#${BASH_REMATCH[1]} & 022) == 0 ))
+    [[ $info =~ User:[[:space:]]+0[[:space:]] ]]
+done
+while read -r digest name; do
+    dest=$factory/vendor/$name
+    debugfs -w -R "write vendor/$name $dest" root.ext4
+    debugfs -w -R "set_inode_field $dest uid 0" root.ext4
+    debugfs -w -R "set_inode_field $dest gid 0" root.ext4
+    debugfs -w -R "set_inode_field $dest mode 0100600" root.ext4
+    info=$(debugfs -R "stat $dest" root.ext4)
+    [[ $info =~ Type:[[:space:]]+regular[[:space:]]+Mode:[[:space:]]+0600 ]]
+    [[ $info =~ User:[[:space:]]+0[[:space:]]+Group:[[:space:]]+0[[:space:]] ]]
+    debugfs -R "dump $dest readback" root.ext4
+    printf '%s  readback\n' "$digest" | sha256sum -c -
+    rm readback
+done < "$manifest"
+e2fsck -fn root.ext4
+img2simg root.ext4 userdata.img
+simg2img userdata.img roundtrip.ext4
+cmp root.ext4 roundtrip.ext4
+sha256sum userdata.img > SHA256SUMS
+mv userdata.img SHA256SUMS "$out/"

@@ -1,0 +1,56 @@
+#!/bin/bash
+# Stage local packages exactly where Phonewave's first-boot installer reads them.
+set -euo pipefail
+umask 077
+if (( $# < 3 )); then
+    echo "usage: $0 official-userdata.img new-directory package.pkg.tar.zst [...]" >&2
+    exit 2
+fi
+stock=$(realpath "$1")
+out=$(realpath -m "$2")
+shift 2
+printf '%s  %s\n' b91abc602c66a267af6c0320b8abb6e048ffccba569c3d999ff4ede73331e233 "$stock" | sha256sum -c -
+mkdir "$out"
+work=$(mktemp -d "$out/work.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+raw="$work/root.ext4"
+simg2img "$stock" "$raw"
+queue=/var/lib/phonewave-system/flashed
+# Use only simple relative names in the debugfs command language.
+for package in "$@"; do
+    name=$(basename "$package")
+    [[ "$name" =~ ^[a-zA-Z0-9@._+-]+\.pkg\.tar\.zst$ ]]
+    ln -s "$(realpath -e "$package")" "$work/$name"
+    printf 'write %s %s/%s\n' "$name" "$queue" "$name" >> "$work/writes"
+done
+(
+    cd "$work"
+    display=/etc/denial/outputs.conf
+    debugfs -R "dump $display outputs.conf" "$raw"
+    test -s outputs.conf
+    printf '\nmode=DSI-1,2944,1840,120000\n' >> outputs.conf
+    chmod 0644 outputs.conf
+    {
+        echo "rm $display"
+        echo "write outputs.conf $display"
+        echo "set_inode_field $display uid 0"
+        echo "set_inode_field $display gid 0"
+        echo 'mkdir /var/lib/phonewave-system'
+        echo "mkdir $queue"
+        cat writes
+    } > commands
+    debugfs -w -f commands "$raw"
+    debugfs -R "dump $display output-readback" "$raw"
+    cmp outputs.conf output-readback
+    for package in *.pkg.tar.zst; do
+        debugfs -R "dump $queue/$package readback" "$raw"
+        cmp "$package" readback
+        rm readback
+    done
+)
+e2fsck -fn "$raw"
+img2simg "$raw" "$work/userdata.img"
+simg2img "$work/userdata.img" "$work/roundtrip.ext4"
+cmp "$raw" "$work/roundtrip.ext4"
+mv "$work/userdata.img" "$out/userdata.img"
+(cd "$out" && sha256sum userdata.img > SHA256SUMS)

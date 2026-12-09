@@ -1,0 +1,66 @@
+#!/bin/sh
+# Run from official rescue with the Wi-Fi format validator alongside the script.
+set -eu
+validator=${1:-$(dirname "$0")/../boot/firmware/validate.awk}
+test -r "$validator"
+test -f /run/rescue
+tr '\000' '\n' </proc/device-tree/compatible | grep -Fxq lenovo,tb375fc
+umask 077
+tmp=$(mktemp -d)
+cleanup() {
+    if grep -Fq " $tmp " /proc/mounts; then umount "$tmp" || return 1; fi
+    rmdir "$tmp"
+}
+trap cleanup EXIT
+mount_factory() {
+    part=
+    for attr in /sys/class/block/*/uevent; do
+        grep -qx "PARTNAME=$1" "$attr" || continue
+        sys=$(readlink -f "${attr%/uevent}")
+        parent=$sys
+        while [ "$parent" != / ]; do
+            compat=$parent/of_node/compatible
+            if [ -r "$compat" ] && tr '\000' '\n' <"$compat" | grep -Fxq mediatek,mt8183-ufshci; then break; fi
+            parent=${parent%/*}
+            [ -n "$parent" ] || parent=/
+        done
+        [ "$parent" != / ] || continue
+        [ -z "$part" ] || return 1
+        part=/dev/${sys##*/}
+        major=$(sed -n 's/^MAJOR=//p' "$attr")
+        minor=$(sed -n 's/^MINOR=//p' "$attr")
+        [ "$(stat -Lc '%t:%T' "$part")" = "$(printf '%x:%x' "$major" "$minor")" ] || return 1
+    done
+    [ -b "$part" ] && mount -t ext4 -o ro,noload,nodev,nosuid,noexec "$part" "$tmp"
+}
+regular() { [ -f "$1" ] && [ ! -L "$1" ]; }
+wifi=unavailable
+bt=unavailable
+audio=unavailable
+if mount_factory nvdata; then
+    dir=$tmp/APCFG/APRDEB
+    if [ ! -L "$tmp/APCFG" ] && [ ! -L "$dir" ]; then
+        if regular "$dir/WIFI" && [ "$(wc -c <"$dir/WIFI")" -eq 6146 ] &&
+            od -An -v -tu1 "$dir/WIFI" | awk -f "$validator"; then wifi=valid; fi
+        if regular "$dir/BT_Addr" && [ "$(wc -c <"$dir/BT_Addr")" -eq 2416 ] &&
+            od -An -N6 -tu1 "$dir/BT_Addr" | awk '{for(i=1;i<=NF;i++)s+=$i} END{exit !(s>0 && s<1530)}'; then bt=valid; fi
+    fi
+    umount "$tmp"
+fi
+if mount_factory persist; then
+    f=$tmp/factory/aw_cali.bin
+    if [ ! -L "$tmp/factory" ] && regular "$f" && [ "$(wc -c <"$f")" -le 64 ] &&
+        od -An -v -tu1 "$f" | awk '
+        {for(i=1;i<=NF;i++) {
+            b=$i+0
+            if (b==0 || b==10 || b==13) end=1
+            else if (end) bad=1
+            else if (b==44) {if (!digits || val<=4000 || val>=15000) bad=1; n++; digits=val=0}
+            else if (b>=48 && b<=57) {digits++;val=val*10+b-48;if(digits>5)bad=1}
+            else bad=1
+        }}
+        END{if(digits){n++;if(val<=4000 || val>=15000)bad=1} exit (bad || n!=4)}'; then audio=valid; fi
+    umount "$tmp"
+fi
+printf 'Wi-Fi %s\nBluetooth %s\nSpeaker calibration %s\n' "$wifi" "$bt" "$audio"
+[ "$wifi:$bt:$audio" = valid:valid:valid ]

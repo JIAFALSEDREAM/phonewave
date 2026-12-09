@@ -1,0 +1,11 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Path
+Target = usr/lib/tb375fc-bluetooth/refresh
+Target = etc/tb375fc/bluetooth-address
+
+[Action]
+Description = Apply the TB375FC factory Bluetooth address to registered controllers
+When = PostTransaction
+Exec = /usr/lib/tb375fc-bluetooth/refresh

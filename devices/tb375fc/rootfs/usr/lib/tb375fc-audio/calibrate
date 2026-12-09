@@ -1,0 +1,36 @@
+#!/usr/bin/python
+# SPDX-License-Identifier: GPL-3.0-or-later
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+factory = Path("/etc/tb375fc/aw_cali.bin")
+if sys.argv[1:] == ["--if-present"]:
+    # The package queue can run before card registration or before provisioning.
+    def is_ready(control):
+        try:
+            card_id = (control.resolve().parent / "id").read_text().strip()
+        except FileNotFoundError:
+            return False
+        return card_id == "TB375FC" and (Path("/dev/snd") / control.name).exists()
+
+    ready = any(is_ready(control) for control in Path("/sys/class/sound").glob("controlC*"))
+    if not ready or not factory.exists():
+        sys.exit(0)
+
+try:
+    blob = factory.read_bytes()
+except FileNotFoundError:
+    sys.exit("TB375FC factory measurements missing; retaining driver attenuation limit")
+
+match = re.fullmatch(rb"([0-9]+),([0-9]+),([0-9]+),([0-9]+),?[\r\n\x00]*", blob)
+if not match or not all(4000 < int(field) < 15000 for field in match.groups()):
+    sys.exit("Invalid TB375FC factory measurements")
+
+for amp, field in enumerate(match.groups()):
+    subprocess.run(
+        ["/usr/bin/amixer", "-q", "-c", "TB375FC", "cset", f"name=Amp{amp} Calib",
+         str(int(field))],
+        check=True,
+    )

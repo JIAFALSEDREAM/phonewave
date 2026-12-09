@@ -1,0 +1,2 @@
+# Apply factory calibration when the ALSA control is available, after ALSA restore.
+ACTION=="add", SUBSYSTEM=="sound", KERNEL=="controlC[0-9]*", ATTRS{id}=="TB375FC", RUN+="/usr/lib/tb375fc-audio/calibrate"

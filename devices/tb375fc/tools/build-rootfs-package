@@ -1,0 +1,35 @@
+#!/bin/bash
+# Package the static TB375FC rootfs for the Phonewave first-boot queue.
+set -euo pipefail
+rootfs=$(dirname "$(realpath "$0")")/../rootfs
+out=$(realpath -m "${1:?usage: build-rootfs-package OUTPUT_DIRECTORY}")
+mkdir -p "$out"
+work=$(mktemp -d "$out/.tb375fc-support.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+epoch=${SOURCE_DATE_EPOCH:-1794952800}
+cat > "$work/.PKGINFO" <<PKGINFO
+pkgname = tb375fc-support
+pkgver = 1-1
+pkgdesc = Lenovo TB375FC audio, Bluetooth and factory provisioning for Phonewave
+arch = any
+license = GPL-2.0-only
+license = GPL-3.0-or-later
+builddate = $epoch
+size = $(du -sb "$rootfs/usr" | cut -f1)
+depend = alsa-ucm-conf
+depend = alsa-utils
+depend = bluez
+depend = bluez-utils
+depend = grep
+depend = python
+depend = radio-addr
+depend = systemd
+depend = util-linux
+conflict = tb375fc-audio
+conflict = tb375fc-bluetooth
+conflict = tb375fc-factory-unit
+conflict = tb375fc-steinerd-gate
+PKGINFO
+tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$epoch" --mode='u=rwX,go=rX' \
+    -cf - -C "$work" .PKGINFO -C "$rootfs" usr | zstd -q -o "$work/package.zst"
+mv "$work/package.zst" "$out/tb375fc-support-1-1-any.pkg.tar.zst"

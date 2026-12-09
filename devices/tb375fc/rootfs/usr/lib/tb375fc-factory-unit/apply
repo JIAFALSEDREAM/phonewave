@@ -1,0 +1,17 @@
+#!/bin/sh
+set -u
+# Called on boot, block-device arrival, and package installation.
+grep -zFxq 'lenovo,tb375fc' /sys/firmware/devicetree/base/compatible 2>/dev/null || exit 0
+status=0
+unshare --mount --propagation private /usr/lib/tb375fc-factory-unit/provision || status=1
+if [ -x /usr/lib/tb375fc-audio/calibrate ]; then
+    /usr/lib/tb375fc-audio/calibrate --if-present || status=1
+fi
+if [ -d /run/systemd/system ] && [ -f /etc/tb375fc/bluetooth-address ]; then
+    for dev in /sys/class/bluetooth/hci*; do
+        [ -d "$dev" ] || continue
+        [ "$(basename "$(readlink -f "$dev/device/driver")")" = btmtkbeif ] || continue
+        systemctl --no-block start "tb375fc-bluetooth@${dev##*/}.service" || status=1
+    done
+fi
+exit "$status"

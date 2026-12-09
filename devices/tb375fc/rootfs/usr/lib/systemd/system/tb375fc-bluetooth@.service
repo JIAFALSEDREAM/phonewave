@@ -1,0 +1,14 @@
+[Unit]
+Description=Provision the TB375FC Bluetooth controller %I
+BindsTo=sys-subsystem-bluetooth-devices-%i.device
+After=sys-subsystem-bluetooth-devices-%i.device bluetooth.service
+Wants=bluetooth.service
+ConditionPathExists=/etc/tb375fc/bluetooth-address
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/tb375fc-bluetooth/configure %i
+RemainAfterExit=yes
+Restart=on-failure
+RestartSec=5s

@@ -1,0 +1,8 @@
+[Unit]
+Description=Import this TB375FC's factory settings (%I)
+After=local-fs.target
+Before=radio-addr-bluetooth.service bluetooth.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/tb375fc-factory-unit/apply

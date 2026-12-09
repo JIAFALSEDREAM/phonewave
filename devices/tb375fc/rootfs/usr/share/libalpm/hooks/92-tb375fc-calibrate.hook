@@ -1,0 +1,11 @@
+[Trigger]
+Type = Path
+Operation = Install
+Operation = Upgrade
+Target = usr/lib/tb375fc-audio/calibrate
+Target = etc/tb375fc/aw_cali.bin
+
+[Action]
+Description = Applying available factory speaker measurements to the registered TB375FC card...
+When = PostTransaction
+Exec = /usr/lib/tb375fc-audio/calibrate --if-present
