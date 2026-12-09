@@ -1,0 +1,26 @@
+#!/bin/bash
+set -euo pipefail
+here=$(dirname "$(realpath "$0")")
+out=$(realpath "${1:?existing output directory}")
+pkg=$(mktemp -d)
+trap 'rm -rf "$pkg"' EXIT
+for unit in droidloom droidloom-gpu; do
+    install -Dm644 "$here/mesa.conf" "$pkg/usr/lib/systemd/user/$unit.service.d/50-tb375fc-mesa.conf"
+done
+install -Dm755 "$here/select-allocator" "$pkg/usr/lib/tb375fc-droidloom/select-allocator"
+install -Dm644 "$here/allocator.conf" "$pkg/usr/lib/systemd/system/droidloomd.service.d/50-tb375fc-allocator.conf"
+cd "$pkg"
+cat > .PKGINFO <<INFO
+pkgname = tb375fc-droidloom-graphics
+pkgver = 1.0-2
+pkgdesc = Select the board Mesa stack for Droidloom user services
+builddate = 1794952800
+packager = TB375FC device integration
+size = $(du -sb usr | cut -f1)
+arch = any
+depend = droidloom-runtime
+depend = python
+depend = tb375fc-denial-mesa
+INFO
+tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@1794952800 -cf - .PKGINFO usr |
+    zstd -q -12 -o "$out/tb375fc-droidloom-graphics-1.0-2-any.pkg.tar.zst"

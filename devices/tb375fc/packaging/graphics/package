@@ -1,0 +1,44 @@
+#!/bin/bash
+# Archive the staged runtime and local service configuration for pacman -U.
+set -euo pipefail
+: "${WORK:?}" "${MESA_SOURCE:?}" "${OUTPUT:?}"
+src=$(dirname "$(realpath "$0")")
+pkg=$(mktemp -d "$WORK/pkg.XXXXXX")
+prefix=usr/lib/tb375fc-mesa
+cp -a "$WORK/stage/usr" "$pkg/"
+cd "$pkg"
+rm -rf "$prefix/include" "$prefix/lib/pkgconfig"
+install -Dm644 "$src/session.conf" "$prefix/session.conf"
+install -Dm644 "$src/graphics.conf" usr/lib/systemd/system/denial.service.d/graphics.conf
+install -Dm644 "$MESA_SOURCE/docs/license.rst" usr/share/licenses/tb375fc-denial-mesa/LICENSE
+test -f "$prefix/share/glvnd/egl_vendor.d/50_mesa.json"
+test -f "$prefix/share/vulkan/icd.d/panfrost_icd.aarch64.json"
+test -f "$prefix/lib/gbm/dri_gbm.so"
+cat > .PKGINFO <<INFO
+pkgname = tb375fc-denial-mesa
+pkgbase = tb375fc-denial-mesa
+pkgver = 26.3.1-1
+pkgdesc = TB375FC Panfrost EGL/GBM and PanVK for the Denial Mobile session
+url = https://mesa3d.org/
+builddate = ${SOURCE_DATE_EPOCH:-1794952800}
+packager = TB375FC device integration
+size = $(du -sb usr | cut -f1)
+arch = aarch64
+license = MIT AND BSD-3-Clause AND SGI-B-2.0
+depend = denial
+depend = glibc
+depend = libgcc
+depend = libstdc++
+depend = libdisplay-info
+depend = systemd-libs
+depend = libglvnd
+depend = libdrm
+depend = wayland
+depend = vulkan-icd-loader
+depend = zstd
+depend = zlib
+depend = expat
+INFO
+mkdir -p "$OUTPUT"
+tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@${SOURCE_DATE_EPOCH:-1794952800}" \
+    -cf - .PKGINFO usr | zstd -q -T1 -12 -f -o "$OUTPUT/tb375fc-denial-mesa-26.3.1-1-aarch64.pkg.tar.zst"

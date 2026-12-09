@@ -1,0 +1,40 @@
+#!/usr/bin/python
+"""Use the stock Droidloom DMA-heap allocator on TB375FC's Panthor render node."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import stat
+import tempfile
+
+base = Path("/etc/droidloom")
+cell = base / "cell.json"
+compatible = Path("/sys/firmware/devicetree/base/compatible")
+if not compatible.exists() or b"lenovo,tb375fc" not in compatible.read_bytes().split(b"\0"):
+    raise SystemExit(0)
+if not cell.exists():
+    raise SystemExit(0)
+
+with (base / "setup.lock").open("a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    config = json.loads(cell.read_bytes())
+    if config.get("graphics_backend") != "drm":
+        raise SystemExit(0)
+    render = Path(config["render_node"])
+    driver = Path("/sys/class/drm") / render.name / "device/driver"
+    if driver.resolve().name != "panthor":
+        raise SystemExit(0)
+    config["graphics_backend"] = "drm_dma_heap"
+    original = cell.stat()
+    with tempfile.NamedTemporaryFile(mode="w", dir=base, delete=False) as out:
+        try:
+            json.dump(config, out, indent=2, ensure_ascii=False)
+            out.write("\n")
+            out.flush()
+            os.fchown(out.fileno(), original.st_uid, original.st_gid)
+            os.fchmod(out.fileno(), stat.S_IMODE(original.st_mode))
+            os.fsync(out.fileno())
+            os.replace(out.name, cell)
+        finally:
+            Path(out.name).unlink(missing_ok=True)
+    print("TB375FC: selected drm_dma_heap for Droidloom on Panthor")
