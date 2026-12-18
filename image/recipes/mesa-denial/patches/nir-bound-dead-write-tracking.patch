@@ -1,0 +1,59 @@
+Subject: nir: bound the dead write elimination worklist
+
+Large array initializers create long sequences of stores to distinct
+elements. Every store scans the pending writes, making optimization
+quadratic. Periodically discard the bookkeeping without removing the
+stores so the worklist stays bounded.
+
+--- a/src/compiler/nir/nir_opt_dead_write_vars.c
++++ b/src/compiler/nir/nir_opt_dead_write_vars.c
+@@ -97,6 +97,13 @@
+          }
+       }
+    }
++
++   /* Large initializers can leave many non-aliasing writes in the array.
++    * Drop the cached entries to bound the search cost. The original
++    * stores stay in the shader.
++    */
++   if (util_dynarray_num_elements(unused_writes, struct write_entry) >= 128)
++      util_dynarray_clear(unused_writes);
+ 
+    /* Add the new write to the unused array. */
+    struct write_entry new_entry = {
+--- a/src/compiler/nir/tests/vars_tests.cpp
++++ b/src/compiler/nir/tests/vars_tests.cpp
+@@ -1539,6 +1539,33 @@
+    nir_validate_shader(b->shader, NULL);
+    ASSERT_EQ(count_intrinsics(nir_intrinsic_load_deref), 1);
+    ASSERT_EQ(count_intrinsics(nir_intrinsic_store_deref), 3);
++}
++
++TEST_F(nir_dead_write_vars_test, large_array_keeps_recent_writes)
++{
++   const unsigned length = 1024;
++   nir_variable *array = create_var(
++      nir_var_mem_global, glsl_array_type(glsl_int_type(), length, 0),
++      "large_array");
++   nir_deref_instr *deref = nir_build_deref_var(b, array);
++
++   for (unsigned i = 0; i < length; i++) {
++      nir_store_deref(b, nir_build_deref_array_imm(b, deref, i),
++                      nir_imm_int(b, i), 1);
++   }
++
++   /* The recent store can be removed. The evicted store stays in the IR. */
++   nir_store_deref(b, nir_build_deref_array_imm(b, deref, length - 1),
++                   nir_imm_int(b, -1), 1);
++   nir_store_deref(b, nir_build_deref_array_imm(b, deref, 0),
++                   nir_imm_int(b, -2), 1);
++
++   nir_validate_shader(b->shader, NULL);
++   EXPECT_TRUE(nir_opt_dead_write_vars(b->shader));
++   nir_validate_shader(b->shader, NULL);
++
++   ASSERT_EQ(count_intrinsics(nir_intrinsic_store_deref), length + 1);
++   EXPECT_EQ(nir_src_as_int(get_intrinsic(nir_intrinsic_store_deref, 0)->src[1]), 0);
+ }
+ 
+ TEST_F(nir_dead_write_vars_test, no_dead_writes_in_block)

@@ -1,0 +1,353 @@
+Subject: panvk: correct G615 texture offsets across two mip levels
+
+The two mips can require different mirror directions. Use the original
+hardware path when one direction suffices. Otherwise use the private
+single-mip sampler and combine the two native results. Preserve the
+gradient descriptor and the reduction mode. The hardware's performance
+trilinear mode blends only across the middle half of the LOD interval.
+
+--- a/src/panfrost/compiler/pan_nir_lower_tex.c
++++ b/src/panfrost/compiler/pan_nir_lower_tex.c
+@@ -879,6 +879,17 @@
+    return nir_vec2(b, word0, word1);
+ }
+ 
++static nir_def *
++va_flip_mirrored_coord(nir_builder *b, nir_def *coord)
++{
++   /* Reduce to the nearest mirror period before changing its phase. */
++   nir_def *periods = nir_fround_even(b, nir_fmul_imm(b, coord, 0.5));
++   nir_def *centered = nir_fsub(b, coord, nir_fmul_imm(b, periods, 2.0));
++   return nir_bcsel(b, nir_flt_imm(b, centered, 0.0),
++                    nir_fadd_imm(b, centered, 1.0),
++                    nir_fadd_imm(b, centered, -1.0));
++}
++
+ /* G615 reduces texture offsets modulo the selected mip's extent when
+  * mirroring, losing the direction of every odd mirrored period. Flip the
+  * affected coordinates while retaining hardware filtering and texel offsets.
+@@ -990,12 +1001,7 @@
+          }
+          nir_def *flip = nir_iand(b, mirror[i], odd);
+ 
+-         /* Reduce to the nearest mirror period before changing its phase. */
+-         nir_def *periods = nir_fround_even(b, nir_fmul_imm(b, coord[i], 0.5));
+-         nir_def *centered = nir_fsub(b, coord[i], nir_fmul_imm(b, periods, 2.0));
+-         nir_def *shifted = nir_bcsel(b, nir_flt_imm(b, centered, 0.0),
+-                                     nir_fadd_imm(b, centered, 1.0),
+-                                     nir_fadd_imm(b, centered, -1.0));
++         nir_def *shifted = va_flip_mirrored_coord(b, coord[i]);
+          coord[i] = nir_bcsel(b, flip, shifted, coord[i]);
+       }
+ 
+@@ -1014,16 +1020,17 @@
+                     nir_def **tex_h_out,
+                     uint32_t *narrow,
+                     nir_def *sr[VA_TEX_SR_COUNT],
+-                    unsigned arch, bool fix_mirrored_repeat_offset)
++                    unsigned arch, bool fix_mirrored_repeat_offset,
++                    nir_def *supplied_gradient)
+ {
+    struct tex_srcs srcs = steal_tex_srcs(b, tex, arch);
+    nir_def *tex_h = va_tex_handle(b, srcs.tex_h, srcs.samp_h);
+ 
+-   nir_def *grad_desc = NULL;
+-   if (!srcs.lod && !srcs.bias && !srcs.min_lod && srcs.ddx)
++   nir_def *grad_desc = supplied_gradient;
++   if (!grad_desc && !srcs.lod && !srcs.bias && !srcs.min_lod && srcs.ddx)
+       grad_desc = build_va_gradient_desc(b, tex_h, tex->sampler_dim, srcs.ddx, srcs.ddy);
+ 
+-   if (fix_mirrored_repeat_offset &&
++   if (!grad_desc && fix_mirrored_repeat_offset &&
+        (tex->op == nir_texop_tex || tex->op == nir_texop_txb) &&
+        srcs.offset && !srcs.min_lod &&
+        (tex->sampler_dim == GLSL_SAMPLER_DIM_1D ||
+@@ -1177,7 +1184,7 @@
+ 
+ static bool
+ va_lower_tex(nir_builder *b, nir_tex_instr *tex, unsigned arch,
+-             bool fix_mirrored_repeat_offset)
++             bool fix_mirrored_repeat_offset, nir_def *supplied_gradient)
+ {
+    /* Convert cube textures to arrays before we start lowering */
+    cube_txf_to_array(tex);
+@@ -1190,7 +1197,7 @@
+    nir_def *sr[VA_TEX_SR_COUNT] = {};
+ 
+    va_collect_tex_srcs(b, tex, &flags, &tex_h, &narrow, sr, arch,
+-                       fix_mirrored_repeat_offset);
++                       fix_mirrored_repeat_offset, supplied_gradient);
+ 
+    tex->backend_flags = PAN_AS_U32(flags);
+ 
+@@ -1306,7 +1313,7 @@
+    nir_def *sr[VA_TEX_SR_COUNT] = {};
+ 
+    b->cursor = nir_before_instr(&tex->instr);
+-   va_collect_tex_srcs(b, tex, &flags, NULL, NULL, sr, arch, false);
++   va_collect_tex_srcs(b, tex, &flags, NULL, NULL, sr, arch, false, NULL);
+    assert(!flags.wide_indices);
+ 
+    /* The gradient descriptor is per-texture so we can't double with one */
+@@ -1456,6 +1463,225 @@
+    return true;
+ }
+ 
++struct va_sample_position {
++   nir_def *coord;
++   nir_def *gradient;
++   nir_def *compare;
++   bool projected;
++};
++
++static nir_def *
++va_sample_at(nir_builder *b, const nir_tex_instr *tex, unsigned arch,
++             struct va_sample_position position, nir_def *sampler,
++             nir_def *lod, bool fix_nearest)
++{
++   nir_tex_instr *sample = nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
++   nir_builder_instr_insert(b, &sample->instr);
++
++   nir_src_rewrite(&sample->src[nir_tex_instr_src_index(sample, nir_tex_src_coord)].src,
++                   position.coord);
++   if (position.projected) {
++      if (position.compare)
++         nir_src_rewrite(&sample->src[nir_tex_instr_src_index(sample, nir_tex_src_comparator)].src,
++                         position.compare);
++      nir_tex_instr_remove_src(sample, nir_tex_instr_src_index(sample, nir_tex_src_projector));
++   }
++   if (sampler)
++      nir_src_rewrite(&sample->src[nir_tex_instr_src_index(sample, nir_tex_src_sampler_handle)].src,
++                      sampler);
++   if (lod)
++      nir_src_rewrite(&sample->src[nir_tex_instr_src_index(sample, nir_tex_src_lod)].src, lod);
++
++   va_lower_tex(b, sample, arch, fix_nearest, position.gradient);
++   b->cursor = nir_after_instr(&sample->instr);
++   return &sample->def;
++}
++
++static nir_def *
++va_sample_at_level(nir_builder *b, const nir_tex_instr *tex, unsigned arch,
++                   struct va_sample_position position, nir_def *sampler,
++                   nir_def *level)
++{
++   nir_def *lod = NULL;
++   if (position.gradient) {
++      /* Keep the gradients and force the level of this individual sample. */
++      nir_def *word0 = nir_channel(b, position.gradient, 0);
++      nir_def *word1 = nir_channel(b, position.gradient, 1);
++      nir_def *deltas = nir_unpack_32_2x16_split_y(b, word0);
++      nir_def *fixed_lod = nir_u2u16(b, nir_ishl_imm(b, level, 8));
++      position.gradient = nir_vec2(b, nir_pack_32_2x16_split(b, fixed_lod, deltas), word1);
++   } else {
++      lod = nir_u2f32(b, level);
++   }
++   return va_sample_at(b, tex, arch, position, sampler, lod, false);
++}
++
++static bool
++va_lower_mirror_trilinear(nir_builder *b, nir_tex_instr *tex, unsigned arch)
++{
++   const bool implicit = tex->op == nir_texop_tex || tex->op == nir_texop_txb;
++   const bool explicit_gradient = tex->op == nir_texop_txd;
++   nir_def *projector = nir_get_tex_src(tex, nir_tex_src_projector);
++   if ((!implicit && !explicit_gradient && tex->op != nir_texop_txl) ||
++       (implicit && b->shader->info.stage != MESA_SHADER_FRAGMENT) ||
++       nir_alu_type_get_base_type(tex->dest_type) != nir_type_float ||
++       (tex->sampler_dim != GLSL_SAMPLER_DIM_1D &&
++        tex->sampler_dim != GLSL_SAMPLER_DIM_2D &&
++        tex->sampler_dim != GLSL_SAMPLER_DIM_3D) ||
++       (projector && !implicit) || nir_get_tex_src(tex, nir_tex_src_min_lod))
++      return false;
++
++   nir_def *offset = nir_get_tex_src(tex, nir_tex_src_offset);
++   if (!offset)
++      return false;
++
++   unsigned axes = tex->coord_components - tex->is_array;
++   bool any_large = false;
++   for (unsigned i = 0; i < axes; i++) {
++      nir_scalar d = nir_scalar_resolved(offset, i);
++      if (!nir_scalar_is_const(d) || nir_scalar_as_int(d) < -1 ||
++          nir_scalar_as_int(d) > 1)
++         any_large = true;
++   }
++   if (!any_large)
++      return false;
++
++   b->cursor = nir_before_instr(&tex->instr);
++   nir_def *sampler = nir_get_tex_src(tex, nir_tex_src_sampler_handle);
++   nir_def *texture = nir_get_tex_src(tex, nir_tex_src_texture_handle);
++   nir_def *requested_lod = nir_get_tex_src(tex, nir_tex_src_lod);
++   struct va_sample_position position = { .coord = nir_get_tex_src(tex, nir_tex_src_coord) };
++
++   /* Keep derivative evaluation outside of control flow that may depend on a
++    * non-uniform sampler handle or texture size.
++    */
++   if (implicit) {
++      struct tex_srcs sources = {
++         .coord = position.coord,
++         .samp_h = sampler,
++         .bias = nir_get_tex_src(tex, nir_tex_src_bias),
++         .proj = projector,
++         .z_cmpr = nir_get_tex_src(tex, nir_tex_src_comparator),
++      };
++      nir_def *handles = va_tex_handle(b, texture, sampler);
++      position.gradient = va_build_implicit_gradient_desc(b, tex, handles, &sources);
++      position.coord = sources.coord;
++      position.compare = sources.z_cmpr;
++      position.projected = projector != NULL;
++   } else if (explicit_gradient) {
++      nir_def *handles = va_tex_handle(b, texture, sampler);
++      position.gradient = build_va_gradient_desc(b, handles, tex->sampler_dim,
++                                                  nir_get_tex_src(tex, nir_tex_src_ddx),
++                                                  nir_get_tex_src(tex, nir_tex_src_ddy));
++   }
++
++   nir_def *words = pan_nir_load_va_desc(b, 3, 32, sampler, 0);
++   nir_def *word0 = nir_channel(b, words, 0);
++   nir_def *wrap[3], *any_mirror = nir_imm_false(b);
++   for (unsigned i = 0; i < axes; i++) {
++      wrap[i] = nir_ieq_imm(b, nir_ubitfield_extract_imm(b, word0, 16 - 4 * i, 4),
++                           12 /* MALI_WRAP_MODE_MIRRORED_REPEAT */);
++      any_mirror = nir_ior(b, any_mirror, wrap[i]);
++   }
++
++   nir_def *mip_mode = nir_ushr_imm(b, word0, 30);
++   nir_if *trilinear = nir_push_if(b, nir_iand(b, any_mirror, nir_inot(b, nir_ult_imm(b, mip_mode, 2))));
++   nir_def *corrected;
++   {
++      nir_def *word1 = nir_channel(b, words, 1);
++      nir_def *lambda;
++      if (position.gradient) {
++         nir_def *gradient_lod = nir_unpack_32_2x16_split_x(b, nir_channel(b, position.gradient, 0));
++         lambda = nir_i2i32(b, gradient_lod);
++      } else {
++         nir_def *sampler_bias = nir_unpack_32_2x16_split_x(b, nir_channel(b, words, 2));
++         lambda = nir_iadd(b, nir_i2i32(b, build_sfixed_8_8(b, requested_lod)),
++                              nir_i2i32(b, sampler_bias));
++      }
++      nir_def *min_lod = nir_ubitfield_extract_imm(b, word1, 0, 13);
++      nir_def *max_lod = nir_ubitfield_extract_imm(b, word1, 16, 13);
++      lambda = nir_iclamp(b, lambda, min_lod, max_lod);
++
++      nir_def *levels = pan_nir_load_va_tex_levels(b, texture);
++      nir_def *last = nir_iadd_imm(b, nir_umax_imm(b, levels, 1), -1);
++      lambda = nir_umin(b, lambda, nir_ishl_imm(b, last, 8));
++
++      /* Performance trilinear uses only the middle half of the fractional
++       * LOD range for blending. Outside it, the hardware selects one mip.
++       */
++      nir_def *raw_fraction = nir_iand_imm(b, lambda, 255);
++      nir_def *perf_fraction = nir_ishl_imm(b, nir_iadd_imm(b, raw_fraction, -64), 1);
++      perf_fraction = nir_iclamp(b, perf_fraction, nir_imm_int(b, 0), nir_imm_int(b, 256));
++      nir_def *perf_lod = nir_iadd(b, nir_iand_imm(b, lambda, ~255), perf_fraction);
++      lambda = nir_bcsel(b, nir_ieq_imm(b, mip_mode, 2 /* Performance Trilinear */),
++                         perf_lod, lambda);
++
++      nir_def *lo = nir_ushr_imm(b, lambda, 8);
++      nir_def *hi = nir_umin(b, nir_iadd_imm(b, lo, 1), last);
++      nir_def *size = pan_nir_load_va_tex_size(b, texture, tex->sampler_dim, false);
++      nir_def *coords_lo[4], *coords_hi[4];
++      nir_def *different = nir_imm_false(b);
++
++      for (unsigned i = 0; i < tex->coord_components; i++) {
++         nir_def *c = nir_channel(b, position.coord, i);
++         coords_lo[i] = coords_hi[i] = c;
++         if (i >= axes)
++            continue;
++
++         nir_def *distance = nir_iabs(b, nir_i2i32(b, nir_channel(b, offset, i)));
++         nir_def *extent = nir_channel(b, size, i);
++         nir_def *width[] = { nir_ushr(b, extent, lo), nir_ushr(b, extent, hi) };
++         nir_def *phase[2];
++         for (unsigned level = 0; level < ARRAY_SIZE(width); level++) {
++            nir_def *divisor = nir_umax_imm(b, width[level], 1);
++            nir_def *periods = nir_udiv(b, distance, divisor);
++            phase[level] = nir_iand(b, nir_ult(b, nir_imm_int(b, 1), width[level]),
++                                       nir_i2b(b, nir_iand_imm(b, periods, 1)));
++            phase[level] = nir_iand(b, wrap[i], phase[level]);
++         }
++         different = nir_ior(b, different, nir_ixor(b, phase[0], phase[1]));
++
++         nir_def *flipped = va_flip_mirrored_coord(b, c);
++         coords_lo[i] = nir_bcsel(b, phase[0], flipped, c);
++         coords_hi[i] = nir_bcsel(b, phase[1], flipped, c);
++      }
++
++      struct va_sample_position low = position, high = position;
++      low.coord = nir_vec(b, coords_lo, tex->coord_components);
++      high.coord = nir_vec(b, coords_hi, tex->coord_components);
++      nir_def *fraction = nir_iand_imm(b, lambda, 255);
++      nir_def *split = nir_iand(b, different, nir_i2b(b, fraction));
++      nir_if *per_level = nir_push_if(b, split);
++      nir_def *blended;
++      {
++         /* The sibling descriptor forces the selected mip and uses the
++          * original minification filter even when sampling level zero.
++          */
++         nir_def *one_mip = nir_iadd_imm(b, sampler, 1);
++         nir_def *low_sample = va_sample_at_level(b, tex, arch, low, one_mip, lo);
++         nir_def *high_sample = va_sample_at_level(b, tex, arch, high, one_mip, hi);
++         nir_def *weight = nir_f2fN(b, nir_fmul_imm(b, nir_u2f32(b, fraction), 1.0 / 256.0),
++                                    low_sample->bit_size);
++         nir_def *reduction = nir_ubitfield_extract_imm(b, word0, 4, 2);
++         blended = nir_flrp(b, low_sample, high_sample, weight);
++         blended = nir_bcsel(b, nir_ieq_imm(b, reduction, 2 /* Minimum */),
++                             nir_fmin(b, low_sample, high_sample), blended);
++         blended = nir_bcsel(b, nir_ieq_imm(b, reduction, 3 /* Maximum */),
++                             nir_fmax(b, low_sample, high_sample), blended);
++      }
++      nir_push_else(b, per_level);
++      nir_def *one_phase = va_sample_at(b, tex, arch, low, NULL, NULL, false);
++      nir_pop_if(b, per_level);
++      corrected = nir_if_phi(b, blended, one_phase);
++   }
++   nir_push_else(b, trilinear);
++   nir_def *native = va_sample_at(b, tex, arch, position, NULL, NULL, true);
++   nir_pop_if(b, trilinear);
++
++   nir_def_replace(&tex->def, nir_if_phi(b, corrected, native));
++   return true;
++}
++
+ struct va_tex_lowering {
+    unsigned arch;
+    bool fix_mirrored_repeat_offset;
+@@ -1466,6 +1692,13 @@
+ {
+    const struct va_tex_lowering *options = cb_data;
+    unsigned arch = options->arch;
++
++   if (nir_tex_instr_src_index(tex, nir_tex_src_backend1) >= 0)
++      return false;
++
++   if (options->fix_mirrored_repeat_offset &&
++       va_lower_mirror_trilinear(b, tex, arch))
++      return true;
+ 
+    switch (tex->op) {
+    case nir_texop_tex:
+@@ -1478,7 +1711,7 @@
+       if (tex->sampler_dim == GLSL_SAMPLER_DIM_BUF)
+          return va_lower_txf_buf(b, tex, arch);
+       else
+-         return va_lower_tex(b, tex, arch, options->fix_mirrored_repeat_offset);
++         return va_lower_tex(b, tex, arch, options->fix_mirrored_repeat_offset, NULL);
+ 
+    case nir_texop_lod:
+       assert(tex->sampler_dim != GLSL_SAMPLER_DIM_BUF);
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -1436,9 +1436,7 @@
+    struct pan_compile_inputs inputs = {
+       .arch = PAN_ARCH,
+       .model = phys_dev->model,
+-      .fix_mirrored_repeat_offset =
+-         phys_dev->model->gpu_prod_id == PAN_PROD_ID(11, 8, 3) &&
+-         phys_dev->model->gpu_variant == 4,
++      .fix_mirrored_repeat_offset = panvk_has_mirror_sampler_variant(dev),
+       .view_mask = (state && state->rp) ? state->mv->view_mask : 0,
+       .robust_modes = robust_modes,
+       .robust_descriptors = dev->vk.enabled_features.nullDescriptor,

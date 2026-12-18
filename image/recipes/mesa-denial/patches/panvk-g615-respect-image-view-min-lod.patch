@@ -1,0 +1,101 @@
+Subject: panvk: respect the G615 image view minimum LOD when correcting offsets
+
+Clamp the mirror phase calculation to the image view after applying the sampler
+bounds. Use Vulkan's integer image-view minimum LOD alternative for this GPU,
+so each mip involved in the workaround can be sampled independently with the
+right filter and the native texture descriptor.
+
+diff --git a/src/panfrost/compiler/pan_nir_lower_tex.c b/src/panfrost/compiler/pan_nir_lower_tex.c
+--- a/src/panfrost/compiler/pan_nir_lower_tex.c
++++ b/src/panfrost/compiler/pan_nir_lower_tex.c
+@@ -890,6 +890,22 @@
+                     nir_fadd_imm(b, centered, -1.0));
+ }
+ 
++static nir_def *
++va_clamp_mirror_lod(nir_builder *b, nir_def *lod, nir_def *sampler_word1,
++                    nir_def *texture)
++{
++   nir_def *sampler_min = nir_ubitfield_extract_imm(b, sampler_word1, 0, 13);
++   nir_def *sampler_max = nir_ubitfield_extract_imm(b, sampler_word1, 16, 13);
++   nir_def *sampler_lod = nir_iclamp(b, lod, sampler_min, sampler_max);
++
++   /* The image view's bounds are relative to the descriptor's base mip. */
++   nir_def *view_bounds = pan_nir_load_va_desc(b, 1, 32, texture, 12);
++   nir_def *view_min = nir_ubitfield_extract_imm(b, view_bounds, 0, 13);
++   nir_def *view_max = nir_ubitfield_extract_imm(b, view_bounds, 16, 13);
++
++   return nir_umin(b, nir_umax(b, sampler_lod, view_min), view_max);
++}
++
+ /* G615 reduces texture offsets modulo the selected mip's extent when
+  * mirroring, losing the direction of every odd mirrored period. Flip the
+  * affected coordinates while retaining hardware filtering and texel offsets.
+@@ -967,16 +983,12 @@
+             lod = nir_iadd(b, nir_i2i32(b, build_sfixed_8_8(b, srcs->lod)),
+                            nir_i2i32(b, sampler_bias));
+          }
+-         nir_def *min_lod = nir_ubitfield_extract_imm(b, word1, 0, 13);
+-         nir_def *max_lod = nir_ubitfield_extract_imm(b, word1, 16, 13);
+-         lod = nir_iclamp(b, lod, min_lod, max_lod);
++         lod = va_clamp_mirror_lod(b, lod, word1, srcs->tex_h);
+          /* Valhall rounds an exact half-level toward the higher mip. */
+          lod = nir_ushr_imm(b, nir_iadd_imm(b, lod, 128), 8);
+          lod = nir_bcsel(b, nir_ieq_imm(b, mip_mode, 1 /* MALI_MIPMAP_MODE_NONE */),
+                         nir_imm_int(b, 0), lod);
+ 
+-         nir_def *levels = pan_nir_load_va_tex_levels(b, srcs->tex_h);
+-         lod = nir_umin(b, lod, nir_iadd_imm(b, nir_umax_imm(b, levels, 1), -1));
+       }
+ 
+       nir_def *size = pan_nir_load_va_tex_size(b, srcs->tex_h, tex->sampler_dim, false);
+@@ -1598,13 +1610,9 @@
+          lambda = nir_iadd(b, nir_i2i32(b, build_sfixed_8_8(b, requested_lod)),
+                               nir_i2i32(b, sampler_bias));
+       }
+-      nir_def *min_lod = nir_ubitfield_extract_imm(b, word1, 0, 13);
+-      nir_def *max_lod = nir_ubitfield_extract_imm(b, word1, 16, 13);
+-      lambda = nir_iclamp(b, lambda, min_lod, max_lod);
+-
++      lambda = va_clamp_mirror_lod(b, lambda, word1, texture);
+       nir_def *levels = pan_nir_load_va_tex_levels(b, texture);
+       nir_def *last = nir_iadd_imm(b, nir_umax_imm(b, levels, 1), -1);
+-      lambda = nir_umin(b, lambda, nir_ishl_imm(b, last, 8));
+ 
+       /* Performance trilinear uses only the middle half of the fractional
+        * LOD range for blending. Outside it, the hardware selects one mip.
+diff --git a/src/panfrost/vulkan/panvk_vX_image_view.c b/src/panfrost/vulkan/panvk_vX_image_view.c
+--- a/src/panfrost/vulkan/panvk_vX_image_view.c
++++ b/src/panfrost/vulkan/panvk_vX_image_view.c
+@@ -11,6 +11,8 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include <math.h>
++
+ #include "vk_format.h"
+ #include "vk_log.h"
+ #include "vk_ycbcr_conversion.h"
+@@ -20,6 +22,7 @@
+ #include "panvk_image.h"
+ #include "panvk_image_view.h"
+ #include "panvk_priv_bo.h"
++#include "panvk_sampler.h"
+ 
+ #include "pan_afbc.h"
+ #include "pan_texture.h"
+@@ -360,6 +363,14 @@
+       .min_lod = view->vk.min_lod,
+    };
+ 
++   /* Use Vulkan's integer image-view LOD alternative on G615. A fractional
++    * clamp could prevent the mirror workaround from sampling the lower mip
++    * independently, and a clamp-induced blend would also have to preserve
++    * the magnification filter when the sampler's LOD is zero or negative.
++    */
++   if (panvk_has_mirror_sampler_variant(device))
++      view->pview.min_lod = floorf(view->vk.min_lod);
++
+    if (view->vk.view_type == VK_IMAGE_VIEW_TYPE_3D) {
+       view->pview.first_layer_or_z_slice = 0;
+       view->pview.last_layer_or_z_slice = view->vk.extent.depth - 1;

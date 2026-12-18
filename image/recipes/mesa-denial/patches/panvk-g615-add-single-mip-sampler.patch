@@ -1,0 +1,451 @@
+Subject: panvk: reserve a sampler for split mip filtering on G615
+
+Keep a second descriptor for mirrored samplers with linear mip
+filtering so the compiler can sample an individual mip with the
+original minification filter. The second descriptor is shared with
+the existing YCbCr chroma slot. YCbCr conversion samplers require
+clamp-to-edge addressing.
+
+--- a/src/panfrost/vulkan/panvk_cmd_desc_state.h
++++ b/src/panfrost/vulkan/panvk_cmd_desc_state.h
+@@ -54,7 +54,7 @@
+ struct panvk_push_set {
+    struct panvk_cmd_pool_obj base;
+    struct panvk_descriptor_set set;
+-   struct panvk_opaque_desc descs[MAX_PUSH_DESCS];
++   struct panvk_opaque_desc descs[MAX_PUSH_DESC_SLOTS];
+ };
+ 
+ struct panvk_descriptor_state {
+--- a/src/panfrost/vulkan/panvk_cmd_meta.h
++++ b/src/panfrost/vulkan/panvk_cmd_meta.h
+@@ -24,7 +24,7 @@
+    } cs;
+    const struct panvk_descriptor_set *set0;
+    struct {
+-      struct panvk_opaque_desc desc_storage[MAX_PUSH_DESCS];
++      struct panvk_opaque_desc desc_storage[MAX_PUSH_DESC_SLOTS];
+       uint64_t descs_dev_addr;
+       uint32_t desc_count;
+       bool dirty;
+@@ -38,7 +38,7 @@
+    const struct panvk_graphics_pipeline *pipeline;
+    const struct panvk_descriptor_set *set0;
+    struct {
+-      struct panvk_opaque_desc desc_storage[MAX_PUSH_DESCS];
++      struct panvk_opaque_desc desc_storage[MAX_PUSH_DESC_SLOTS];
+       uint64_t descs_dev_addr;
+       uint32_t desc_count;
+       bool dirty;
+--- a/src/panfrost/vulkan/panvk_descriptor_set_layout.h
++++ b/src/panfrost/vulkan/panvk_descriptor_set_layout.h
+@@ -23,6 +23,12 @@
+ #define MAX_DYNAMIC_UNIFORM_BUFFERS   16
+ #define MAX_DYNAMIC_STORAGE_BUFFERS   8
+ #define MAX_PUSH_DESCS                32
++#if PAN_ARCH == 11
++/* A combined descriptor can occupy three texture and two sampler slots. */
++#define MAX_PUSH_DESC_SLOTS           (5 * MAX_PUSH_DESCS)
++#else
++#define MAX_PUSH_DESC_SLOTS           MAX_PUSH_DESCS
++#endif
+ #define MAX_INLINE_UNIFORM_BLOCK_SIZE (1 << 16)
+ #define MAX_DYNAMIC_BUFFERS                                                    \
+    (MAX_DYNAMIC_UNIFORM_BUFFERS + MAX_DYNAMIC_STORAGE_BUFFERS)
+@@ -87,7 +93,7 @@
+     */
+    unsigned textures_per_desc;
+ 
+-   /* if samplers are present, maximum number of planes required per sampler;
++   /* if samplers are present, maximum number of slots required per sampler;
+     * 0 otherwise
+     */
+    unsigned samplers_per_desc;
+@@ -124,9 +130,14 @@
+ static inline uint32_t
+ panvk_get_desc_stride(const struct panvk_descriptor_set_binding_layout *layout)
+ {
+-   /* One descriptor for each sampler plane, and one for each texture. */
+-   return layout->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+-      ? layout->textures_per_desc + layout->samplers_per_desc : 1;
++   switch (layout->type) {
++   case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
++      return layout->textures_per_desc + layout->samplers_per_desc;
++   case VK_DESCRIPTOR_TYPE_SAMPLER:
++      return layout->samplers_per_desc;
++   default:
++      return 1;
++   }
+ }
+ 
+ static inline uint32_t
+@@ -181,10 +192,12 @@
+ get_subdesc_idx(const struct panvk_descriptor_set_binding_layout *layout,
+                 struct panvk_subdesc_info subdesc)
+ {
+-   assert((subdesc.type == IMPLICIT_SUBDESC_TYPE) ||
+-          (layout->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
+-           (subdesc.type == VK_DESCRIPTOR_TYPE_SAMPLER ||
+-            subdesc.type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE)));
++   assert(subdesc.type == IMPLICIT_SUBDESC_TYPE ||
++          (subdesc.type == VK_DESCRIPTOR_TYPE_SAMPLER &&
++           (layout->type == VK_DESCRIPTOR_TYPE_SAMPLER ||
++            layout->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)) ||
++          (subdesc.type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
++           layout->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER));
+ 
+    uint32_t subdesc_idx = 0;
+ 
+--- a/src/panfrost/vulkan/panvk_sampler.h
++++ b/src/panfrost/vulkan/panvk_sampler.h
+@@ -12,12 +12,24 @@
+ 
+ #include <stdint.h>
+ 
++#include "pan_model.h"
++#include "panvk_device.h"
+ #include "vk_sampler.h"
+ 
+-/* We use 2 sampler planes for YCbCr conversion with different filters for
+- * the Y and CbCr components.
++/* The second descriptor holds the YCbCr chroma sampler or the G615
++ * nearest-mip sampler.
+  */
+ #define PANVK_MAX_DESCS_PER_SAMPLER 2
++
++static inline bool
++panvk_has_mirror_sampler_variant(const struct panvk_device *device)
++{
++   const struct pan_model *model =
++      to_panvk_physical_device(device->vk.physical)->model;
++
++   return PAN_ARCH == 11 && model->gpu_prod_id == PAN_PROD_ID(11, 8, 3) &&
++          model->gpu_variant == 4;
++}
+ 
+ struct panvk_sampler {
+    struct vk_sampler vk;
+--- a/src/panfrost/vulkan/panvk_vX_descriptor_set.c
++++ b/src/panfrost/vulkan/panvk_vX_descriptor_set.c
+@@ -94,6 +94,29 @@
+ #endif
+ 
+ static void
++write_sampler_slots(struct panvk_descriptor_set *set,
++                    const struct panvk_sampler *sampler, uint32_t binding,
++                    uint32_t elem)
++{
++   const struct panvk_descriptor_set_binding_layout *layout =
++      &set->layout->bindings[binding];
++   assert(!sampler || sampler->desc_count <= layout->samplers_per_desc);
++
++   for (uint8_t slot = 0; slot < layout->samplers_per_desc; slot++) {
++      if (sampler && slot < sampler->desc_count) {
++         write_desc(set, binding, elem, &sampler->descs[slot],
++                    SAMPLER_SUBDESC(slot));
++      } else if (sampler && sampler->vk.ycbcr_conversion) {
++         /* Matching luma and chroma filters share the primary sampler. */
++         write_desc(set, binding, elem, &sampler->descs[0],
++                    SAMPLER_SUBDESC(slot));
++      } else {
++         write_nulldesc(set, binding, elem, SAMPLER_SUBDESC(slot));
++      }
++   }
++}
++
++static void
+ write_sampler_desc(struct panvk_descriptor_set *set,
+                    const VkDescriptorImageInfo *const pImageInfo,
+                    uint32_t binding, uint32_t elem, bool write_immutable)
+@@ -113,18 +136,7 @@
+       sampler = panvk_sampler_from_handle(pImageInfo->sampler);
+    }
+ 
+-   if (!sampler) {
+-      for (uint8_t plane = 0; plane < binding_layout->samplers_per_desc;
+-           plane++)
+-         write_nulldesc(set, binding, elem,
+-                        get_sampler_subdesc_info(binding_layout->type, plane));
+-      return;
+-   }
+-
+-   for (uint8_t plane = 0; plane < sampler->desc_count; plane++) {
+-      write_desc(set, binding, elem, &sampler->descs[plane],
+-                 get_sampler_subdesc_info(binding_layout->type, plane));
+-   }
++   write_sampler_slots(set, sampler, binding, elem);
+ }
+ 
+ static void
+@@ -381,15 +393,19 @@
+                               VK_OBJECT_TYPE_DESCRIPTOR_POOL))
+       return panvk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
+-   uint32_t desc_count = 0;
++   const bool mirror_sampler_variant = panvk_has_mirror_sampler_variant(device);
++   uint64_t desc_count = 0;
+    for (unsigned i = 0; i < pCreateInfo->poolSizeCount; ++i) {
+-      if (!vk_descriptor_type_is_dynamic(pCreateInfo->pPoolSizes[i].type)) {
++      const VkDescriptorType type = pCreateInfo->pPoolSizes[i].type;
++      if (!vk_descriptor_type_is_dynamic(type)) {
+          const struct panvk_descriptor_set_binding_layout layout = {
+-            .type = pCreateInfo->pPoolSizes[i].type,
++            .type = type,
+             .textures_per_desc = PANVK_MAX_PLANES,
+-            .samplers_per_desc = PANVK_MAX_DESCS_PER_SAMPLER,
++            .samplers_per_desc =
++               type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
++               mirror_sampler_variant ? PANVK_MAX_DESCS_PER_SAMPLER : 1,
+          };
+-         desc_count += panvk_get_desc_stride(&layout) *
++         desc_count += (uint64_t)panvk_get_desc_stride(&layout) *
+                        pCreateInfo->pPoolSizes[i].descriptorCount;
+       }
+    }
+@@ -448,24 +464,9 @@
+           VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT_EXT)
+          array_size = variable_count;
+ 
+-      for (uint32_t j = 0; j < array_size; j++) {
+-         struct panvk_sampler *sampler =
+-            layout->bindings[b].immutable_samplers[j];
+-         if (!sampler) {
+-            for (uint8_t plane = 0;
+-                 plane < layout->bindings[b].samplers_per_desc; plane++)
+-               write_nulldesc(
+-                  set, b, j,
+-                  get_sampler_subdesc_info(layout->bindings[b].type, plane));
+-            continue;
+-         }
+-         for (uint8_t plane = 0; plane < sampler->desc_count; plane++) {
+-            write_desc(set, b, j,
+-                       &sampler->descs[plane],
+-                       get_sampler_subdesc_info(layout->bindings[b].type,
+-                                                plane));
+-         }
+-      }
++      for (uint32_t j = 0; j < array_size; j++)
++         write_sampler_slots(set, layout->bindings[b].immutable_samplers[j],
++                             b, j);
+    }
+ }
+ 
+@@ -664,6 +665,31 @@
+    return VK_SUCCESS;
+ }
+ 
++static void
++advance_sampler_binding(const struct panvk_descriptor_set_layout *layout,
++                        uint32_t *binding, uint32_t *elem)
++{
++   /* Consecutive Vulkan bindings may have different hardware strides. */
++   while (*elem >= layout->bindings[*binding].desc_count) {
++      *elem -= layout->bindings[*binding].desc_count;
++      ++*binding;
++      assert(*binding < layout->binding_count);
++   }
++}
++
++static void
++write_sampler_binding_desc(struct panvk_descriptor_set *set,
++                           const VkDescriptorImageInfo *info,
++                           uint32_t *binding, uint32_t *elem,
++                           VkDescriptorType type, bool write_immutable_samplers)
++{
++   advance_sampler_binding(set->layout, binding, elem);
++   if (type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
++      write_image_view_desc(set, info, *binding, *elem, type);
++   write_sampler_desc(set, info, *binding, *elem, write_immutable_samplers);
++   ++*elem;
++}
++
+ VkResult
+ panvk_per_arch(descriptor_set_write)(struct panvk_descriptor_set *set,
+                                      const VkWriteDescriptorSet *write,
+@@ -671,23 +697,16 @@
+ {
+    switch (write->descriptorType) {
+    case VK_DESCRIPTOR_TYPE_SAMPLER:
++   case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: {
++      uint32_t binding = write->dstBinding;
++      uint32_t elem = write->dstArrayElement;
+       for (uint32_t j = 0; j < write->descriptorCount; j++) {
+-         write_sampler_desc(set, write->pImageInfo + j, write->dstBinding,
+-                            write->dstArrayElement + j,
+-                            write_immutable_samplers);
++         write_sampler_binding_desc(set, write->pImageInfo + j, &binding,
++                                    &elem, write->descriptorType,
++                                    write_immutable_samplers);
+       }
+       break;
+-
+-   case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+-      for (uint32_t j = 0; j < write->descriptorCount; j++) {
+-         write_image_view_desc(set, write->pImageInfo + j, write->dstBinding,
+-                               write->dstArrayElement + j,
+-                               write->descriptorType);
+-         write_sampler_desc(set, write->pImageInfo + j, write->dstBinding,
+-                            write->dstArrayElement + j,
+-                            write_immutable_samplers);
+-      }
+-      break;
++   }
+ 
+    case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+@@ -758,8 +777,42 @@
+    assert(dst_binding_layout->type == src_binding_layout->type || src_mutable || dst_mutable);
+ 
+    switch (src_binding_layout->type) {
++   case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: {
++      uint32_t src_binding = copy->srcBinding, dst_binding = copy->dstBinding;
++      uint32_t src_elem = copy->srcArrayElement, dst_elem = copy->dstArrayElement;
++
++      for (uint32_t i = 0; i < copy->descriptorCount; i++) {
++         advance_sampler_binding(src_set->layout, &src_binding, &src_elem);
++         advance_sampler_binding(dst_set->layout, &dst_binding, &dst_elem);
++         const struct panvk_descriptor_set_binding_layout *src_layout =
++            &src_set->layout->bindings[src_binding];
++         const struct panvk_descriptor_set_binding_layout *dst_layout =
++            &dst_set->layout->bindings[dst_binding];
++         const unsigned textures =
++            MIN2(src_layout->textures_per_desc, dst_layout->textures_per_desc);
++         const void *src = get_desc_slot_ptr(src_set, src_binding, src_elem,
++                                             TEX_SUBDESC(0));
++         write_desc_data(dst_set, dst_binding, dst_elem, TEX_SUBDESC(0), 0,
++                         src, textures * PANVK_DESCRIPTOR_SIZE);
++
++         /* Copy from the sampler offset in each layout and leave immutable
++          * destination samplers in place.
++          */
++         if (!dst_layout->immutable_samplers) {
++            const unsigned samplers =
++               MIN2(src_layout->samplers_per_desc, dst_layout->samplers_per_desc);
++            src = get_desc_slot_ptr(src_set, src_binding, src_elem,
++                                    SAMPLER_SUBDESC(0));
++            write_desc_data(dst_set, dst_binding, dst_elem, SAMPLER_SUBDESC(0),
++                            0, src, samplers * PANVK_DESCRIPTOR_SIZE);
++         }
++         ++src_elem;
++         ++dst_elem;
++      }
++      break;
++   }
++
+    case VK_DESCRIPTOR_TYPE_SAMPLER:
+-   case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+    case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+    case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+@@ -851,27 +904,17 @@
+ 
+       switch (entry->type) {
+       case VK_DESCRIPTOR_TYPE_SAMPLER:
++      case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: {
++         uint32_t binding = entry->binding;
++         uint32_t elem = entry->array_element;
+          for (uint32_t j = 0; j < entry->array_count; j++) {
+             const VkDescriptorImageInfo *info =
+                data + entry->offset + j * entry->stride;
+-
+-            write_sampler_desc(set, info, entry->binding,
+-                               entry->array_element + j,
+-                               write_immutable_samplers);
++            write_sampler_binding_desc(set, info, &binding, &elem,
++                                       entry->type, write_immutable_samplers);
+          }
+          break;
+-
+-      case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+-         for (uint32_t j = 0; j < entry->array_count; j++) {
+-            const VkDescriptorImageInfo *info =
+-               data + entry->offset + j * entry->stride;
+-            write_image_view_desc(set, info, entry->binding,
+-                                  entry->array_element + j, entry->type);
+-            write_sampler_desc(set, info, entry->binding,
+-                               entry->array_element + j,
+-                               write_immutable_samplers);
+-         }
+-         break;
++      }
+ 
+       case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+       case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+--- a/src/panfrost/vulkan/panvk_vX_descriptor_set_layout.c
++++ b/src/panfrost/vulkan/panvk_vX_descriptor_set_layout.c
+@@ -69,6 +69,18 @@
+ {
+    return is_sampler(binding->descriptorType) &&
+       binding->pImmutableSamplers != NULL;
++}
++
++static unsigned
++binding_sampler_count(const struct panvk_device *device, VkDescriptorType type)
++{
++   /* The mutable descriptor type list does not support sampler types. */
++   if ((type == VK_DESCRIPTOR_TYPE_SAMPLER ||
++        type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) &&
++       panvk_has_mirror_sampler_variant(device))
++      return PANVK_MAX_DESCS_PER_SAMPLER;
++
++   return is_sampler(type);
+ }
+ 
+ static void
+@@ -175,8 +187,8 @@
+       if (is_texture(binding_layout->type))
+          binding_layout->textures_per_desc = 1;
+ 
+-      if (is_sampler(binding_layout->type))
+-         binding_layout->samplers_per_desc = 1;
++      binding_layout->samplers_per_desc =
++         binding_sampler_count(device, binding_layout->type);
+ 
+       if (binding_has_immutable_samplers(binding)) {
+          binding_layout->immutable_samplers = samplers;
+@@ -280,6 +292,8 @@
+    VkDevice _device, const VkDescriptorSetLayoutCreateInfo *pCreateInfo,
+    VkDescriptorSetLayoutSupport *pSupport)
+ {
++   VK_FROM_HANDLE(panvk_device, device, _device);
++
+    const VkDescriptorSetLayoutBindingFlagsCreateInfo *binding_flags =
+       vk_find_struct_const(pCreateInfo->pNext,
+                            DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO);
+@@ -318,7 +332,7 @@
+       }
+ 
+       unsigned textures_per_desc = is_texture(type) ? 1 : 0;
+-      unsigned samplers_per_desc = is_sampler(type) ? 1 : 0;
++      unsigned samplers_per_desc = binding_sampler_count(device, type);
+       if (binding_has_immutable_samplers(binding)) {
+          for (uint32_t j = 0; j < binding->descriptorCount; j++) {
+             VK_FROM_HANDLE(panvk_sampler, sampler,
+--- a/src/panfrost/vulkan/panvk_vX_sampler.c
++++ b/src/panfrost/vulkan/panvk_vX_sampler.c
+@@ -225,6 +225,25 @@
+                                  sampler->vk.reduction_mode,
+                                  pCreateInfo->flags);
+       }
++   } else if (panvk_has_mirror_sampler_variant(device) &&
++              pCreateInfo->mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR &&
++              (pCreateInfo->addressModeU ==
++                  VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT ||
++               pCreateInfo->addressModeV ==
++                  VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT ||
++               pCreateInfo->addressModeW ==
++                  VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT)) {
++      /* The shader selects an exact mip from the sampler at handle + 1. */
++      VkSamplerCreateInfo variant = *pCreateInfo;
++      variant.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
++      variant.mipLodBias = 0.0f;
++      variant.minLod = 0.0f;
++      variant.maxLod = VK_LOD_CLAMP_NONE;
++
++      sampler->desc_count = 2;
++      panvk_sampler_fill_desc(&variant, &sampler->descs[1], border_color,
++                              variant.minFilter, variant.minFilter,
++                              sampler->vk.reduction_mode, variant.flags);
+    }
+ 
+    *pSampler = panvk_sampler_to_handle(sampler);

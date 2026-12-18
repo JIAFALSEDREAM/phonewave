@@ -18,6 +18,37 @@ edit the list, raise `pkgrel` and run `image/pack mesa-denial`.
   Pixel 6 (oriole), pairing Valhall descriptors, ISA, and IDVS
   MALLOC_VERTEX_JOB with the panfrost JM submission backend.
 
+- `nir-bound-copy-prop-var-buckets.patch` bounds the NIR copy propagation
+  cache for large arrays. On the Mali-G615, the Vulkan CTS large
+  specialization-constant test otherwise spends minutes comparing dereferences.
+
+- `nir-bound-dead-write-tracking.patch` bounds the worklist used by NIR dead
+  write elimination on the same path. Eviction discards only bookkeeping.
+
+- `panvk-g615-fix-mirrored-repeat-nearest.patch` corrects offsets that cross
+  an odd number of mirrored periods on Mali-G615, including gather and
+  samples that select the nearest mip level.
+
+- `panvk-g615-add-single-mip-sampler.patch` reserves a private sampler
+  descriptor for selecting a single mip during linear mip filtering.
+
+- `panvk-g615-fix-mirrored-repeat-linear.patch` samples both mip levels when
+  their mirror directions differ. It uses the native gradients and the
+  hardware blend weights, including the narrower blend interval used
+  with anisotropic filtering.
+
+- `panvk-g615-respect-image-view-min-lod.patch` uses Vulkan's integer
+  image-view minimum LOD alternative on the G615 and accounts for that
+  minimum when computing the mirror phase.
+
+- `panvk-g615-fix-implicit-compute-mip-offset.patch` applies the trilinear
+  correction to implicit LOD sampling in compute derivative groups.
+
+- `panvk-enable-mt6897-g615.patch` enables Vulkan enumeration by default
+  for the MT6897 Mali-G615 MC6 r1p3 tested on TB375FC. Other v11 GPUs
+  still need explicit opt-in. The non-conformance warning and zero
+  conformance version remain in place.
+
 ## Chasing GPU faults
 
 A devcoredump watcher keeps every fault, not just the first:

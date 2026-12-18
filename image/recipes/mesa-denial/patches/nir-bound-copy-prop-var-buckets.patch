@@ -1,0 +1,68 @@
+Subject: nir: bound copy propagation for large variable buckets
+
+Each write scans the copies for its destination variable. Large SPIR-V
+array initializers produce hundreds of thousands of distinct stores and
+make these scans quadratic. Limit the recorded copies per bucket and
+discard the cached facts on overflow. This retains propagation for recent
+stores without relying on more aggressive alias assumptions.
+
+--- a/src/compiler/nir/nir_opt_copy_prop_vars.c
++++ b/src/compiler/nir/nir_opt_copy_prop_vars.c
+@@ -412,6 +412,12 @@
+ {
+    struct util_dynarray *copies_array =
+       copies_array_for_deref(state, copies, deref);
++
++   /* A large array initializer can leave a distinct entry for every store.
++    * Drop cached copies periodically to bound the cost of scanning the bucket.
++    */
++   if (util_dynarray_num_elements(copies_array, struct copy_entry) >= 128)
++      util_dynarray_clear(copies_array);
+ 
+    struct copy_entry new_entry = {
+       .dst = *deref,
+--- a/src/compiler/nir/tests/vars_tests.cpp
++++ b/src/compiler/nir/tests/vars_tests.cpp
+@@ -450,6 +450,42 @@
+       nir_intrinsic_instr *store = get_intrinsic(nir_intrinsic_store_deref, i);
+       EXPECT_EQ(store->src[1].ssa, stored_value);
+    }
++}
++
++TEST_F(nir_copy_prop_vars_test, large_array_keeps_recent_copies)
++{
++   const unsigned length = 1024;
++   nir_variable *array = nir_local_variable_create(
++      b->impl, glsl_array_type(glsl_int_type(), length, 0), "large_array");
++   nir_variable *out = nir_local_variable_create(
++      b->impl, glsl_int_type(), "out");
++   nir_deref_instr *deref = nir_build_deref_var(b, array);
++   nir_def *last_value = nullptr;
++
++   for (unsigned i = 0; i < length; i++) {
++      last_value = nir_imm_int(b, i);
++      nir_store_deref(b, nir_build_deref_array_imm(b, deref, i),
++                      last_value, 1);
++   }
++
++   nir_def *last_load = nir_load_deref(
++      b, nir_build_deref_array_imm(b, deref, length - 1));
++   nir_def *first_load = nir_load_deref(
++      b, nir_build_deref_array_imm(b, deref, 0));
++   nir_store_var(b, out, first_load, 1);
++   nir_store_var(b, out, last_load, 1);
++
++   nir_validate_shader(b->shader, NULL);
++   EXPECT_TRUE(nir_opt_copy_prop_vars(b->shader));
++   nir_validate_shader(b->shader, NULL);
++
++   /* The old load stays in the shader, while the recent value propagates. */
++   ASSERT_EQ(count_intrinsics(nir_intrinsic_load_deref), 1);
++   ASSERT_EQ(count_intrinsics(nir_intrinsic_store_deref), length + 2);
++   EXPECT_EQ(get_intrinsic(nir_intrinsic_store_deref, length)->src[1].ssa,
++             first_load);
++   EXPECT_EQ(get_intrinsic(nir_intrinsic_store_deref, length + 1)->src[1].ssa,
++             last_value);
+ }
+ 
+ TEST_F(nir_copy_prop_vars_test, store_store_load)

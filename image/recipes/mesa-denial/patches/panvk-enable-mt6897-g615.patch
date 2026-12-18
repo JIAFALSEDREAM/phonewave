@@ -1,0 +1,46 @@
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -424,6 +424,26 @@
+    vk_physical_device_finish(&device->vk);
+ }
+ 
++static bool
++is_mt6897_g615(const struct panvk_physical_device *device,
++               const drmDevice *drm_device, unsigned core_count)
++{
++   if (device->model->gpu_prod_id != PAN_PROD_ID(11, 8, 3) ||
++       device->model->gpu_variant != 4 || core_count != 6 ||
++       pan_rev(device->kmod.dev->props.gpu_id) != PAN_REV(1, 3) ||
++       drm_device->bustype != DRM_BUS_PLATFORM ||
++       !drm_device->deviceinfo.platform)
++      return false;
++
++   char **compat = drm_device->deviceinfo.platform->compatible;
++   for (; compat && *compat; compat++) {
++      if (strcmp(*compat, "mediatek,mt6897-mali") == 0)
++         return true;
++   }
++
++   return false;
++}
++
+ VkResult
+ panvk_physical_device_init(struct panvk_physical_device *device,
+                            struct panvk_instance *instance,
+@@ -453,9 +473,15 @@
+    }
+ 
+    switch (arch) {
++   case 11:
++      /* Enable only the tested G615 configuration. Keep the v11
++       * non-conformance warning and conformance version unchanged.
++       */
++      if (is_mt6897_g615(device, drm_device, core_count))
++         break;
++      FALLTHROUGH;
+    case 6:
+    case 7:
+-   case 11:
+    case 14:
+       if (!os_get_option("PAN_I_WANT_A_BROKEN_VULKAN_DRIVER")) {
+          result = panvk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,

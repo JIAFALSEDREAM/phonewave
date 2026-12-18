@@ -1,0 +1,408 @@
+Subject: panvk: correct G615 texture offsets with nearest mip selection
+
+Recover the mirror direction discarded by the hardware when the texel
+offset exceeds a mip's extent. Use the existing sampler and gradient
+descriptors so that native filtering, projected coordinates, LOD bias
+and sampler clamps remain in use. Gather uses the base level.
+
+Limit the compiler change to application shaders on the PanVK G615.
+
+--- a/src/panfrost/compiler/bifrost/bifrost_nir.c
++++ b/src/panfrost/compiler/bifrost/bifrost_nir.c
+@@ -888,7 +888,8 @@
+                &info->vs.needs_extended_fifo);
+    }
+ 
+-   NIR_PASS(_, nir, pan_nir_lower_tex, gpu_arch);
++   NIR_PASS(_, nir, pan_nir_lower_tex, gpu_arch,
++            inputs->fix_mirrored_repeat_offset && !nir->info.internal);
+    NIR_PASS(_, nir, pan_nir_lower_image, gpu_arch);
+ 
+    /* Remove useless movs left behind from lower_io_to_scalar/vectorize_io */
+--- a/src/panfrost/compiler/pan_compiler.h
++++ b/src/panfrost/compiler/pan_compiler.h
+@@ -37,6 +37,7 @@
+    const struct pan_model *model;
+    bool is_blend, is_blit;
+    bool no_idvs;
++   bool fix_mirrored_repeat_offset;
+    uint32_t view_mask;
+ 
+    /* Number of colour buffers gl_FragColor broadcasts to.  Only useful for
+--- a/src/panfrost/compiler/pan_nir.h
++++ b/src/panfrost/compiler/pan_nir.h
+@@ -340,7 +340,7 @@
+ 
+ void pan_nir_lower_mediump_io(nir_shader *nir);
+ 
+-bool pan_nir_lower_tex(nir_shader *nir, unsigned arch);
++bool pan_nir_lower_tex(nir_shader *nir, unsigned arch, bool fix_mirrored_repeat_offset);
+ bool pan_nir_lower_image(nir_shader *nir, unsigned arch);
+ bool pan_nir_opt_var_tex(nir_shader *nir, unsigned arch);
+ 
+--- a/src/panfrost/compiler/pan_nir_lower_tex.c
++++ b/src/panfrost/compiler/pan_nir_lower_tex.c
+@@ -831,6 +831,182 @@
+    }
+ }
+ 
++static nir_def *
++va_build_implicit_gradient_desc(nir_builder *b, nir_tex_instr *tex,
++                                nir_def *tex_h, struct tex_srcs *srcs)
++{
++   /* Compute the hardware gradient from the original position before changing
++    * its mirror phase. Explicitly project so the gradient and sample see the
++    * same image-space coordinates.
++    */
++   if (srcs->proj) {
++      assert(!tex->is_array);
++      nir_def *inv_proj = nir_frcp(b, srcs->proj);
++      srcs->coord = nir_fmul(b, srcs->coord, inv_proj);
++      if (srcs->z_cmpr)
++         srcs->z_cmpr = nir_fmul(b, srcs->z_cmpr, inv_proj);
++      srcs->proj = NULL;
++   }
++
++   struct pan_va_tex_flags flags = {
++      .wide_indices = tex_h->num_components > 1,
++      .lod_clamp_disable = true,
++      .lod_bias_disable = srcs->bias != NULL,
++   };
++
++   nir_def *desc = nir_build_tex(b, nir_texop_gradient_pan,
++                        .dim = tex->sampler_dim,
++                        .dest_type = nir_type_uint32,
++                        .backend_flags = PAN_AS_U32(flags),
++                        .texture_handle = nir_pad_vector_imm_int(b, tex_h, 0, 2),
++                        .backend1 = nir_trim_vector(b, srcs->coord,
++                                                    tex->coord_components - tex->is_array));
++   if (!srcs->bias)
++      return desc;
++
++   nir_def *word0 = nir_channel(b, desc, 0);
++   nir_def *word1 = nir_channel(b, desc, 1);
++   nir_def *lod = nir_i2i32(b, nir_unpack_32_2x16_split_x(b, word0));
++   nir_def *sampler_bias = pan_nir_load_va_desc(b, 1, 16, srcs->samp_h, 8);
++   nir_def *shader_bias = build_sfixed_8_8(b, srcs->bias);
++   nir_def *bias = nir_iadd(b, nir_i2i32(b, sampler_bias), nir_i2i32(b, shader_bias));
++   bias = nir_iclamp(b, bias, nir_imm_int(b, -32767), nir_imm_int(b, 32767));
++   lod = nir_iadd(b, lod, bias);
++   lod = nir_iclamp(b, lod, nir_imm_int(b, -32768), nir_imm_int(b, 32767));
++
++   nir_def *deltas = nir_unpack_32_2x16_split_y(b, word0);
++   word0 = nir_pack_32_2x16_split(b, nir_i2i16(b, lod), deltas);
++   return nir_vec2(b, word0, word1);
++}
++
++/* G615 reduces texture offsets modulo the selected mip's extent when
++ * mirroring, losing the direction of every odd mirrored period. Flip the
++ * affected coordinates while retaining hardware filtering and texel offsets.
++ */
++static void
++va_correct_mirror_offset(nir_builder *b, nir_tex_instr *tex,
++                         struct tex_srcs *srcs, nir_def *grad_desc)
++{
++   bool is_gather = tex->op == nir_texop_tg4;
++   if (!(is_gather || (tex->op == nir_texop_txl && srcs->lod) ||
++         ((tex->op == nir_texop_txd || tex->op == nir_texop_tex ||
++           tex->op == nir_texop_txb) && grad_desc)) || !srcs->offset ||
++       srcs->proj || srcs->min_lod ||
++       (tex->sampler_dim != GLSL_SAMPLER_DIM_1D &&
++        tex->sampler_dim != GLSL_SAMPLER_DIM_2D &&
++        tex->sampler_dim != GLSL_SAMPLER_DIM_3D))
++      return;
++
++   unsigned axes = srcs->offset->num_components;
++   uint32_t phase_masks[3] = { 0 };
++   unsigned dynamic_axes = 0;
++   bool has_offsets = false;
++   for (unsigned i = 0; i < axes; i++) {
++      nir_scalar off = nir_scalar_resolved(srcs->offset, i);
++      if (!nir_scalar_is_const(off)) {
++         dynamic_axes |= 1u << i;
++         has_offsets = true;
++         continue;
++      }
++
++      int64_t offset = nir_scalar_as_int(off);
++      if (offset < -8 || offset > 7)
++         return;
++
++      unsigned abs_offset = offset < 0 ? -offset : offset;
++      /* Every mirrored texel of a one-texel mip has the same value. */
++      for (unsigned w = 2; w <= abs_offset; w++) {
++         if ((abs_offset / w) & 1)
++            phase_masks[i] |= 1u << w;
++      }
++      has_offsets |= phase_masks[i] != 0;
++   }
++   if (!has_offsets)
++      return;
++
++   nir_def *sampler = pan_nir_load_va_desc(b, 2, 32, srcs->samp_h, 0);
++   nir_def *word0 = nir_channel(b, sampler, 0);
++   nir_def *word1 = nir_channel(b, sampler, 1);
++   nir_def *mip_mode = nir_ushr_imm(b, word0, 30);
++   nir_def *mirror[3] = { NULL };
++   nir_def *mirror_any = nir_imm_false(b);
++
++   for (unsigned i = 0; i < axes; i++) {
++      if (phase_masks[i] == 0 && !(dynamic_axes & (1u << i)))
++         continue;
++
++      nir_def *wrap = nir_ubitfield_extract_imm(b, word0, 16 - 4 * i, 4);
++      mirror[i] = nir_ieq_imm(b, wrap, 12 /* MALI_WRAP_MODE_MIRRORED_REPEAT */);
++      mirror_any = nir_ior(b, mirror_any, mirror[i]);
++   }
++
++   nir_def *native_coord = srcs->coord;
++   nir_def *sample_coord;
++   /* Gather uses the base level even when the sampler requests mip filtering. */
++   nir_def *supported_mip = is_gather ? nir_imm_true(b) : nir_ult_imm(b, mip_mode, 2);
++   nir_if *adjust = nir_push_if(b, nir_iand(b, mirror_any, supported_mip));
++   {
++      nir_def *lod = nir_imm_int(b, 0);
++      if (!is_gather) {
++         if (grad_desc) {
++            lod = nir_unpack_32_2x16_split_x(b, nir_channel(b, grad_desc, 0));
++            lod = nir_i2i32(b, lod);
++         } else {
++            nir_def *sampler_bias = pan_nir_load_va_desc(b, 1, 16, srcs->samp_h, 8);
++            lod = nir_iadd(b, nir_i2i32(b, build_sfixed_8_8(b, srcs->lod)),
++                           nir_i2i32(b, sampler_bias));
++         }
++         nir_def *min_lod = nir_ubitfield_extract_imm(b, word1, 0, 13);
++         nir_def *max_lod = nir_ubitfield_extract_imm(b, word1, 16, 13);
++         lod = nir_iclamp(b, lod, min_lod, max_lod);
++         /* Valhall rounds an exact half-level toward the higher mip. */
++         lod = nir_ushr_imm(b, nir_iadd_imm(b, lod, 128), 8);
++         lod = nir_bcsel(b, nir_ieq_imm(b, mip_mode, 1 /* MALI_MIPMAP_MODE_NONE */),
++                        nir_imm_int(b, 0), lod);
++
++         nir_def *levels = pan_nir_load_va_tex_levels(b, srcs->tex_h);
++         lod = nir_umin(b, lod, nir_iadd_imm(b, nir_umax_imm(b, levels, 1), -1));
++      }
++
++      nir_def *size = pan_nir_load_va_tex_size(b, srcs->tex_h, tex->sampler_dim, false);
++      nir_def *coord[4];
++
++      for (unsigned i = 0; i < native_coord->num_components; i++) {
++         coord[i] = nir_channel(b, native_coord, i);
++         if (i >= axes || !mirror[i])
++            continue;
++
++         nir_def *width = nir_ushr(b, nir_channel(b, size, i), lod);
++         nir_def *odd;
++         if (dynamic_axes & (1u << i)) {
++            nir_def *offset = nir_iabs(b, nir_i2i32(b, nir_channel(b, srcs->offset, i)));
++            nir_def *q = nir_udiv(b, offset, nir_umax_imm(b, width, 1));
++            odd = nir_iand(b, nir_ult(b, nir_imm_int(b, 1), width),
++                           nir_i2b(b, nir_iand_imm(b, q, 1)));
++         } else {
++            odd = nir_ushr(b, nir_imm_int(b, phase_masks[i]), width);
++            odd = nir_iand(b, nir_ule_imm(b, width, 8),
++                           nir_i2b(b, nir_iand_imm(b, odd, 1)));
++         }
++         nir_def *flip = nir_iand(b, mirror[i], odd);
++
++         /* Reduce to the nearest mirror period before changing its phase. */
++         nir_def *periods = nir_fround_even(b, nir_fmul_imm(b, coord[i], 0.5));
++         nir_def *centered = nir_fsub(b, coord[i], nir_fmul_imm(b, periods, 2.0));
++         nir_def *shifted = nir_bcsel(b, nir_flt_imm(b, centered, 0.0),
++                                     nir_fadd_imm(b, centered, 1.0),
++                                     nir_fadd_imm(b, centered, -1.0));
++         coord[i] = nir_bcsel(b, flip, shifted, coord[i]);
++      }
++
++      sample_coord = nir_vec(b, coord, native_coord->num_components);
++   }
++   nir_push_else(b, adjust);
++   nir_pop_if(b, adjust);
++
++   srcs->coord = nir_if_phi(b, sample_coord, native_coord);
++}
++
+ static void
+ va_collect_tex_srcs(nir_builder *b,
+                     nir_tex_instr *tex,
+@@ -838,10 +1014,25 @@
+                     nir_def **tex_h_out,
+                     uint32_t *narrow,
+                     nir_def *sr[VA_TEX_SR_COUNT],
+-                    unsigned arch)
++                    unsigned arch, bool fix_mirrored_repeat_offset)
+ {
+    struct tex_srcs srcs = steal_tex_srcs(b, tex, arch);
+    nir_def *tex_h = va_tex_handle(b, srcs.tex_h, srcs.samp_h);
++
++   nir_def *grad_desc = NULL;
++   if (!srcs.lod && !srcs.bias && !srcs.min_lod && srcs.ddx)
++      grad_desc = build_va_gradient_desc(b, tex_h, tex->sampler_dim, srcs.ddx, srcs.ddy);
++
++   if (fix_mirrored_repeat_offset &&
++       (tex->op == nir_texop_tex || tex->op == nir_texop_txb) &&
++       srcs.offset && !srcs.min_lod &&
++       (tex->sampler_dim == GLSL_SAMPLER_DIM_1D ||
++        tex->sampler_dim == GLSL_SAMPLER_DIM_2D ||
++        tex->sampler_dim == GLSL_SAMPLER_DIM_3D))
++      grad_desc = va_build_implicit_gradient_desc(b, tex, tex_h, &srcs);
++
++   if (fix_mirrored_repeat_offset)
++      va_correct_mirror_offset(b, tex, &srcs, grad_desc);
+ 
+    if (tex_h->num_components > 1) {
+       flags->wide_indices = true;
+@@ -971,15 +1162,13 @@
+             flags->lod_mode = BI_VA_LOD_MODE_EXPLICIT;
+             sr[VA_TEX_SR_LOD] = nir_u2u32(b, build_sfixed_8_8(b, srcs.lod));
+          }
+-      } else if (srcs.bias || srcs.min_lod) {
++      } else if (!grad_desc && (srcs.bias || srcs.min_lod)) {
+          flags->lod_mode = BI_VA_LOD_MODE_COMPUTED_BIAS;
+          sr[VA_TEX_SR_LOD] = build_lod_bias_clamp(b, srcs.bias, srcs.min_lod);
+-      } else if (srcs.ddx || srcs.ddy) {
++      } else if (grad_desc) {
+          flags->lod_mode = BI_VA_LOD_MODE_GRDESC;
+-         nir_def *grdesc = build_va_gradient_desc(b, tex_h, tex->sampler_dim,
+-                                                  srcs.ddx, srcs.ddy);
+-         sr[VA_TEX_SR_GRDESC0] = nir_channel(b, grdesc, 0);
+-         sr[VA_TEX_SR_GRDESC1] = nir_channel(b, grdesc, 1);
++         sr[VA_TEX_SR_GRDESC0] = nir_channel(b, grad_desc, 0);
++         sr[VA_TEX_SR_GRDESC1] = nir_channel(b, grad_desc, 1);
+       } else {
+          flags->lod_mode = BI_VA_LOD_MODE_COMPUTED_LOD;
+       }
+@@ -987,7 +1176,8 @@
+ }
+ 
+ static bool
+-va_lower_tex(nir_builder *b, nir_tex_instr *tex, unsigned arch)
++va_lower_tex(nir_builder *b, nir_tex_instr *tex, unsigned arch,
++             bool fix_mirrored_repeat_offset)
+ {
+    /* Convert cube textures to arrays before we start lowering */
+    cube_txf_to_array(tex);
+@@ -999,7 +1189,8 @@
+    uint32_t narrow = 0;
+    nir_def *sr[VA_TEX_SR_COUNT] = {};
+ 
+-   va_collect_tex_srcs(b, tex, &flags, &tex_h, &narrow, sr, arch);
++   va_collect_tex_srcs(b, tex, &flags, &tex_h, &narrow, sr, arch,
++                       fix_mirrored_repeat_offset);
+ 
+    tex->backend_flags = PAN_AS_U32(flags);
+ 
+@@ -1045,12 +1236,20 @@
+ 
+ static bool
+ va_try_lower_tex_dual(nir_builder *b, nir_tex_instr *tex_a,
+-                      nir_tex_instr *tex_b, unsigned arch)
++                      nir_tex_instr *tex_b, unsigned arch,
++                      bool fix_mirrored_repeat_offset)
+ {
+    assert(va_tex_can_dual(tex_a));
+    assert(va_tex_can_dual(tex_b));
+ 
+    if (tex_a->op != tex_b->op || tex_a->num_srcs != tex_b->num_srcs)
++      return false;
++
++   /* Each texture or sampler can require a different phase correction. */
++   if (fix_mirrored_repeat_offset &&
++       (tex_a->op == nir_texop_txl || tex_a->op == nir_texop_tex ||
++        tex_a->op == nir_texop_txb) &&
++       nir_tex_instr_src_index(tex_a, nir_tex_src_offset) >= 0)
+       return false;
+ 
+    nir_def *tex_h_a = NULL, *samp_h_a = NULL;
+@@ -1107,7 +1306,7 @@
+    nir_def *sr[VA_TEX_SR_COUNT] = {};
+ 
+    b->cursor = nir_before_instr(&tex->instr);
+-   va_collect_tex_srcs(b, tex, &flags, NULL, NULL, sr, arch);
++   va_collect_tex_srcs(b, tex, &flags, NULL, NULL, sr, arch, false);
+    assert(!flags.wide_indices);
+ 
+    /* The gradient descriptor is per-texture so we can't double with one */
+@@ -1257,10 +1456,16 @@
+    return true;
+ }
+ 
++struct va_tex_lowering {
++   unsigned arch;
++   bool fix_mirrored_repeat_offset;
++};
++
+ static bool
+ va_lower_tex_instr(nir_builder *b, nir_tex_instr *tex, void *cb_data)
+ {
+-   unsigned arch = *(unsigned *)cb_data;
++   const struct va_tex_lowering *options = cb_data;
++   unsigned arch = options->arch;
+ 
+    switch (tex->op) {
+    case nir_texop_tex:
+@@ -1273,7 +1478,7 @@
+       if (tex->sampler_dim == GLSL_SAMPLER_DIM_BUF)
+          return va_lower_txf_buf(b, tex, arch);
+       else
+-         return va_lower_tex(b, tex, arch);
++         return va_lower_tex(b, tex, arch, options->fix_mirrored_repeat_offset);
+ 
+    case nir_texop_lod:
+       assert(tex->sampler_dim != GLSL_SAMPLER_DIM_BUF);
+@@ -1290,7 +1495,8 @@
+ }
+ 
+ static bool
+-va_try_lower_tex_dual_impl(nir_function_impl *impl, unsigned arch)
++va_try_lower_tex_dual_impl(nir_function_impl *impl, unsigned arch,
++                           bool fix_mirrored_repeat_offset)
+ {
+    bool progress = false;
+ 
+@@ -1310,7 +1516,8 @@
+ 
+          nir_tex_instr **match = NULL;
+          util_dynarray_foreach(&tex_instrs, nir_tex_instr *, prev_tex) {
+-            if (va_try_lower_tex_dual(&build, *prev_tex, tex, arch)) {
++            if (va_try_lower_tex_dual(&build, *prev_tex, tex, arch,
++                                      fix_mirrored_repeat_offset)) {
+                match = prev_tex;
+                break;
+             }
+@@ -1336,17 +1543,18 @@
+ }
+ 
+ bool
+-pan_nir_lower_tex(nir_shader *nir, unsigned arch)
++pan_nir_lower_tex(nir_shader *nir, unsigned arch, bool fix_mirrored_repeat_offset)
+ {
+    if (arch >= 9) {
+       bool progress = false;
+       if (pan_use_kraid(arch, nir->info.stage, nir->info.internal)) {
+          nir_foreach_function_impl(impl, nir)
+-            progress |= va_try_lower_tex_dual_impl(impl, arch);
+-      }
+-
++            progress |= va_try_lower_tex_dual_impl(impl, arch, fix_mirrored_repeat_offset);
++      }
++
++      struct va_tex_lowering options = { arch, fix_mirrored_repeat_offset };
+       return nir_shader_tex_pass(nir, va_lower_tex_instr,
+-                                 nir_metadata_none, &arch) || progress;
++                                 nir_metadata_none, &options) || progress;
+    } else if (arch >= 6) {
+       return nir_shader_tex_pass(nir, bi_lower_tex_instr,
+                                  nir_metadata_control_flow, &arch);
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -1436,6 +1436,9 @@
+    struct pan_compile_inputs inputs = {
+       .arch = PAN_ARCH,
+       .model = phys_dev->model,
++      .fix_mirrored_repeat_offset =
++         phys_dev->model->gpu_prod_id == PAN_PROD_ID(11, 8, 3) &&
++         phys_dev->model->gpu_variant == 4,
+       .view_mask = (state && state->rp) ? state->mv->view_mask : 0,
+       .robust_modes = robust_modes,
+       .robust_descriptors = dev->vk.enabled_features.nullDescriptor,
