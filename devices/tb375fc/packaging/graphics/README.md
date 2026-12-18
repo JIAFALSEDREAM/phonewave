@@ -20,3 +20,33 @@ Set these environment variables to absolute paths before running the scripts.
 Run `build` followed by `package` from this directory or by absolute
 path. Include `tb375fc-denial-mesa-26.3.1-1-aarch64.pkg.tar.zst` in
 `tools/build-userdata` or install it on an existing system with `pacman -U`.
+
+## Switching an existing board to system Mesa
+
+For an installation with the private runtime above, build the four
+`mesa-denial` packages from the image recipe and run
+`./build-system-mesa /existing/output/directory` here. The resulting
+`tb375fc-system-mesa` package requires the system Panfrost and PanVK
+packages from 27.0.0_devel.20261103.98a55f45-8 or newer. Install the five
+archives together with `pacman -U`. Keep the older board packages installed.
+
+The selector masks the private Mesa drop-ins for Denial and both Droidloom
+user units. The launcher picks the separate Panthor render node. Droidloom
+keeps its allocator configuration. Applications with their own Mesa runtime
+can still select it.
+
+Save any desktop work before restarting the session. Run these commands
+from the serial console as the Denial user.
+
+```sh
+sudo systemctl daemon-reload
+systemctl --user daemon-reload
+/usr/bin/denial-session --check
+sudo systemctl restart denial
+```
+
+Check that the render driver is `panthor` and that `vulkaninfo --summary`
+lists the Mali-G615 without a driver override. PanVK still reports a zero
+conformance version on this GPU. To restore the private runtime, remove
+`tb375fc-system-mesa` with `pacman -R` and repeat the reload and restart.
+Remove the selector before downgrading the system Mesa packages.

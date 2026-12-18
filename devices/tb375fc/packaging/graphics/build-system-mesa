@@ -1,0 +1,36 @@
+#!/bin/bash
+# Select the system drivers without removing the legacy board packages.
+set -euo pipefail
+umask 022
+out=$(realpath "${1:?existing output directory}")
+test -d "$out"
+pkg=$(mktemp -d)
+trap 'rm -rf "$pkg"' EXIT
+cd "$pkg"
+
+# Mask only the three private Mesa overrides. The Denial launcher detects
+# Panthor automatically. Droidloom's allocator runs in a separate unit.
+for dropin in system/denial.service.d/graphics.conf \
+              user/droidloom.service.d/50-tb375fc-mesa.conf \
+              user/droidloom-gpu.service.d/50-tb375fc-mesa.conf; do
+    mkdir -p "etc/systemd/${dropin%/*}"
+    ln -s /dev/null "etc/systemd/$dropin"
+done
+
+version=1.0-1
+minimum=27.0.0_devel.20261103.98a55f45-8
+epoch=${SOURCE_DATE_EPOCH:-1797033600}
+cat > .PKGINFO <<INFO
+pkgname = tb375fc-system-mesa
+pkgver = $version
+pkgdesc = Use system Panfrost and PanVK in Denial and Droidloom on TB375FC
+builddate = $epoch
+packager = TB375FC device integration
+size = $(du -sb etc | cut -f1)
+arch = aarch64
+depend = denial
+depend = mesa-denial>=$minimum
+depend = vulkan-panfrost-denial>=$minimum
+INFO
+tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$epoch" \
+    -cf - .PKGINFO etc | zstd -q -12 -o "$out/tb375fc-system-mesa-$version-aarch64.pkg.tar.zst"
