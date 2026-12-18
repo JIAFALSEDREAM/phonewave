@@ -1,0 +1,25 @@
+From: Denial Mesa packaging
+Subject: [PATCH] vulkan/wsi/wayland: use the compositor clock for FIFO commits
+
+Presentation feedback is converted from the compositor clock into the
+swapchain time domain. Automatic FIFO scheduling therefore produces a
+target in the swapchain time domain, while wp_commit_timer_v1 expects a
+timestamp in the compositor clock. Convert the target before sending it.
+
+This can delay each commit on compositors that use CLOCK_MONOTONIC_RAW
+when the swapchain uses CLOCK_MONOTONIC.
+
+diff --git a/src/vulkan/wsi/wsi_common_wayland.c b/src/vulkan/wsi/wsi_common_wayland.c
+--- a/src/vulkan/wsi/wsi_common_wayland.c
++++ b/src/vulkan/wsi/wsi_common_wayland.c
+@@ -3333,7 +3333,9 @@
+       /* Take back 500 us as a safety margin, to ensure we don't miss our
+        * target due to round-off error.
+        */
+-      timespec_from_nsec(&target_ts, target - 500000);
++      uint64_t wayland_target =
++         wsi_wl_convert_wayland_to_swapchain_time(chain, target - 500000, true);
++      timespec_from_nsec(&target_ts, wayland_target);
+    }
+ 
+    wp_commit_timer_v1_set_timestamp(chain->commit_timer,

@@ -49,6 +49,17 @@ edit the list, raise `pkgrel` and run `image/pack mesa-denial`.
   still need explicit opt-in. The non-conformance warning and zero
   conformance version remain in place.
 
+- `vulkan-wsi-wayland-fix-fifo-commit-clock.patch` sends automatic FIFO
+  deadlines in the compositor's clock domain. This restores normal frame
+  pacing on Weston when it advertises CLOCK_MONOTONIC_RAW.
+
+- `vulkan-wsi-wayland-fix-present-wait2-forward-progress.patch` makes
+  `vkWaitForPresent2KHR` use the `vkWaitForPresentKHR` implementation. Both
+  are only exposed with presentation feedback, and the shared implementation
+  unblocks a wait for the last queued present when the surface is occluded or
+  otherwise not presented. Without it, a wait on the second of two swapchains
+  in the headless Weston kiosk session times out.
+
 ## Chasing GPU faults
 
 A devcoredump watcher keeps every fault, not just the first:

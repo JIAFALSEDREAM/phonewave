@@ -28,9 +28,11 @@ _patches=(turnip-no-BV-pipe-on-the-Adreno-722.patch
           panvk-g615-fix-mirrored-repeat-linear.patch
           panvk-g615-respect-image-view-min-lod.patch
           panvk-g615-fix-implicit-compute-mip-offset.patch
-          panvk-enable-mt6897-g615.patch)
+          panvk-enable-mt6897-g615.patch
+          vulkan-wsi-wayland-fix-fifo-commit-clock.patch
+          vulkan-wsi-wayland-fix-present-wait2-forward-progress.patch)
 pkgver=27.0.0_devel.20261103.${_commit:0:8}
-pkgrel=8
+pkgrel=9
 pkgdesc="Open-source OpenGL drivers"
 url="https://www.mesa3d.org/"
 arch=(aarch64)
