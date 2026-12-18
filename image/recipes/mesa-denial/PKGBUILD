@@ -33,7 +33,7 @@ _patches=(turnip-no-BV-pipe-on-the-Adreno-722.patch
           vulkan-wsi-wayland-fix-present-wait2-forward-progress.patch
           panvk-nir-licr-dowhile-trap.patch)
 pkgver=27.0.0_devel.20261103.${_commit:0:8}
-pkgrel=10
+pkgrel=11
 pkgdesc="Open-source OpenGL drivers"
 url="https://www.mesa3d.org/"
 arch=(aarch64)

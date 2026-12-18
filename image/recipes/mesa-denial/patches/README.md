@@ -65,7 +65,10 @@ edit the list, raise `pkgrel` and run `image/pack mesa-denial`.
   may spawn vertex invocations for non-existing vertices; if such an
   invocation reads a zero vertex attribute, the dynamic do-while trap test can
   loop forever. An invariant sole loop terminator is forced to its terminating
-  value so the extra invocation finishes instead of hanging the GPU.
+  value so the extra invocation finishes instead of hanging the GPU. The
+  condition check also rejects direct `load_deref` conditions whose variable
+  is written inside the loop (even when LICM hoists the dereference) and
+  loop-varying dereference chains, so loop-carried conditions are preserved.
 
 ## Chasing GPU faults
 

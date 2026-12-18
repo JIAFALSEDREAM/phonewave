@@ -31,7 +31,7 @@ diff -urN a/src/compiler/nir/nir.h b/src/compiler/nir/nir.h
 diff -urN a/src/compiler/nir/nir_opt_licr.c b/src/compiler/nir/nir_opt_licr.c
 --- /dev/null
 +++ b/src/compiler/nir/nir_opt_licr.c
-@@ -0,0 +1,210 @@
+@@ -0,0 +1,296 @@
 +/*
 + * Copyright © 2024 Arm Ltd.
 + *
@@ -46,6 +46,108 @@ diff -urN a/src/compiler/nir/nir_opt_licr.c b/src/compiler/nir/nir_opt_licr.c
 +#include "nir_control_flow.h"
 +
 +static bool
++is_deref_chain_loop_invariant(nir_deref_instr *deref, nir_loop *loop)
++{
++   if (deref == NULL)
++      return true;
++
++   nir_block *preblock = nir_loop_predecessor_block(loop);
++
++   /* If the deref instruction is before the loop, it's invariant. */
++   if (deref->instr.block->index <= preblock->index)
++      return true;
++
++   switch (deref->deref_type) {
++   case nir_deref_type_var:
++      return true;
++
++   case nir_deref_type_struct:
++      return is_deref_chain_loop_invariant(nir_deref_instr_parent(deref),
++                                           loop);
++
++   case nir_deref_type_array:
++   case nir_deref_type_array_wildcard: {
++      if (deref->deref_type == nir_deref_type_array) {
++         nir_instr *index_instr = nir_def_instr(deref->arr.index.ssa);
++         if (index_instr->block->index > preblock->index &&
++             index_instr->type != nir_instr_type_load_const &&
++             index_instr->type != nir_instr_type_undef)
++            return false;
++      }
++      return is_deref_chain_loop_invariant(nir_deref_instr_parent(deref),
++                                           loop);
++   }
++
++   default:
++      return false;
++   }
++}
++
++static bool
++is_var_written_in_loop(nir_variable *loop_var, nir_loop *loop)
++{
++   nir_foreach_block_in_cf_node(loop_block, &loop->cf_node) {
++      nir_foreach_instr(instr, loop_block) {
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++
++         nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
++         switch (intrin->intrinsic) {
++         case nir_intrinsic_store_deref:
++         case nir_intrinsic_copy_deref:
++         case nir_intrinsic_memcpy_deref:
++         case nir_intrinsic_deref_atomic:
++         case nir_intrinsic_deref_atomic_swap:
++         case nir_intrinsic_cmat_store: {
++            /* Destination in all of store_deref, copy_deref, memcpy_deref,
++             * cmat_store and the atomics is src[0].
++             */
++            nir_variable *store_var = nir_intrinsic_get_var(intrin, 0);
++            if (store_var == loop_var)
++               return true;
++            break;
++         }
++         default:
++            break;
++         }
++      }
++   }
++
++   return false;
++}
++
++static bool
++is_load_deref_loop_invariant(nir_intrinsic_instr *load_intrin, nir_loop *loop)
++{
++   nir_block *preblock = nir_loop_predecessor_block(loop);
++
++   /* If the load itself is before the loop, its result is invariant. */
++   if (load_intrin->instr.block->index <= preblock->index)
++      return true;
++
++   /* If the load was not from a variable, assume it's not invariant. */
++   nir_variable *loop_var = nir_intrinsic_get_var(load_intrin, 0);
++   if (!loop_var)
++      return false;
++
++   /* A loop-varying dereference may load a different element each iteration. */
++   if (!is_deref_chain_loop_invariant(nir_src_as_deref(load_intrin->src[0]),
++                                      loop))
++      return false;
++
++   /* If the loop variable was written to in the loop, the load is not
++    * invariant.
++    */
++   if (is_var_written_in_loop(loop_var, loop))
++      return false;
++
++   /* The loop variable was not written to in the loop, the load is
++    * invariant.
++    */
++   return true;
++}
++
++static bool
 +is_src_loop_invariant(nir_src *src, void *state)
 +{
 +   nir_loop *loop = state;
@@ -57,8 +159,9 @@ diff -urN a/src/compiler/nir/nir_opt_licr.c b/src/compiler/nir/nir_opt_licr.c
 +   if (parent_instr->block->index <= preblock->index)
 +      return true;
 +
-+   /* If the parent instr is load_const, it's invariant. */
-+   if (parent_instr->type == nir_instr_type_load_const)
++   /* If the parent instr is load_const or undef, it's invariant. */
++   if (parent_instr->type == nir_instr_type_load_const ||
++       parent_instr->type == nir_instr_type_undef)
 +      return true;
 +
 +   /* If the parent instr otherwise is not an intrinsic load deref,
@@ -70,30 +173,7 @@ diff -urN a/src/compiler/nir/nir_opt_licr.c b/src/compiler/nir/nir_opt_licr.c
 +   if (load_intrin->intrinsic != nir_intrinsic_load_deref)
 +      return false;
 +
-+   /* In the load was not from a variable, assume it's not invariant. */
-+   nir_variable *loop_var = nir_intrinsic_get_var(load_intrin, 0);
-+   if (!loop_var)
-+      return false;
-+
-+   /* Check if the loop variable has been written to in the loop */
-+   nir_foreach_block_in_cf_node(loop_block, &loop->cf_node) {
-+      nir_foreach_instr(instr, loop_block) {
-+         if (instr->type != nir_instr_type_intrinsic)
-+            continue;
-+         nir_intrinsic_instr *store_intrin = nir_instr_as_intrinsic(instr);
-+         if (store_intrin->intrinsic != nir_intrinsic_store_deref)
-+            continue;
-+
-+         nir_variable *store_var = nir_intrinsic_get_var(store_intrin, 0);
-+         /* If the loop variable was written to in the loop, the src is not
-+          * invariant. */
-+         if (store_var == loop_var)
-+            return false;
-+      }
-+   }
-+
-+   /* The loop variable was not written to in the loop, the src is invariant. */
-+   return true;
++   return is_load_deref_loop_invariant(load_intrin, loop);
 +}
 +
 +static bool
@@ -104,7 +184,13 @@ diff -urN a/src/compiler/nir/nir_opt_licr.c b/src/compiler/nir/nir_opt_licr.c
 +   case nir_instr_type_undef:
 +      return true;
 +
-+   case nir_instr_type_intrinsic:
++   case nir_instr_type_intrinsic: {
++      nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(cond_instr);
++      if (intrin->intrinsic == nir_intrinsic_load_deref)
++         return is_load_deref_loop_invariant(intrin, loop);
++      return nir_foreach_src(cond_instr, is_src_loop_invariant, loop);
++   }
++
 +   case nir_instr_type_alu:
 +   case nir_instr_type_tex:
 +   case nir_instr_type_deref:
@@ -245,7 +331,7 @@ diff -urN a/src/compiler/nir/nir_opt_licr.c b/src/compiler/nir/nir_opt_licr.c
 diff -urN a/src/compiler/nir/tests/opt_licr_tests.cpp b/src/compiler/nir/tests/opt_licr_tests.cpp
 --- /dev/null
 +++ b/src/compiler/nir/tests/opt_licr_tests.cpp
-@@ -0,0 +1,300 @@
+@@ -0,0 +1,401 @@
 +/*
 + * Copyright © 2024 Arm Ltd.
 + *
@@ -546,10 +632,111 @@ diff -urN a/src/compiler/nir/tests/opt_licr_tests.cpp b/src/compiler/nir/tests/o
 +
 +   nir_validate_shader(b->shader, NULL);
 +}
++
++TEST_F(nir_opt_licr_test, opt_licr_direct_load_not_invariant)
++{
++   nir_variable *keep_going =
++      nir_variable_create(b->shader, nir_var_shader_temp, glsl_bool_type(), "keep_going");
++   nir_store_var(b, keep_going, nir_imm_bool(b, true), 0x1);
++   nir_deref_instr *var_deref = nir_build_deref_var(b, keep_going);
++
++   nir_loop *loop = nir_push_loop(b);
++   {
++      nir_def *var_def = nir_load_deref(b, var_deref);
++      nir_if *nif = nir_push_if(b, var_def);
++      nir_push_else(b, nif);
++      nir_jump(b, nir_jump_break);
++      nir_pop_if(b, nif);
++
++      nir_store_deref(b, var_deref, nir_imm_bool(b, false), 0x1);
++   }
++   nir_pop_loop(b, loop);
++
++   /* The loop condition is a direct load from a variable written in the loop;
++    * it is not loop invariant and must not be rewritten, even if the deref
++    * itself was hoisted before the loop.
++    */
++   ASSERT_FALSE(nir_opt_licr(b->shader));
++
++   nir_validate_shader(b->shader, NULL);
++}
++
++TEST_F(nir_opt_licr_test, opt_licr_loop_phi_condition_not_optimized)
++{
++   nir_def *a_init = nir_imm_float(b, 1.0f);
++   nir_def *b_init = nir_imm_float(b, 2.0f);
++
++   nir_loop *loop = nir_push_loop(b);
++   nir_block *top_block =
++      nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node));
++   nir_block *head_block = nir_loop_first_block(loop);
++
++   nir_phi_instr *still_phi = nir_phi_instr_create(b->shader);
++   nir_def_init(&still_phi->instr, &still_phi->def, 1, 1);
++   nir_phi_instr_add_src(still_phi, top_block, nir_imm_bool(b, true));
++
++   nir_phi_instr *a_next_phi = nir_phi_instr_create(b->shader);
++   nir_def_init(&a_next_phi->instr, &a_next_phi->def, 1, 32);
++   nir_phi_instr_add_src(a_next_phi, top_block, a_init);
++
++   nir_phi_instr *b_next_phi = nir_phi_instr_create(b->shader);
++   nir_def_init(&b_next_phi->instr, &b_next_phi->def, 1, 32);
++   nir_phi_instr_add_src(b_next_phi, top_block, b_init);
++
++   /* if (still_loop) { } else { break; } */
++   nir_if *nif = nir_push_if(b, &still_phi->def);
++   nir_push_else(b, nif);
++   nir_jump(b, nir_jump_break);
++   nir_pop_if(b, nif);
++
++   nir_block *latch = nir_cursor_current_block(b->cursor);
++   nir_phi_instr_add_src(still_phi, latch, nir_imm_bool(b, false));
++   nir_phi_instr_add_src(a_next_phi, latch, &b_next_phi->def);
++   nir_phi_instr_add_src(b_next_phi, latch, &a_next_phi->def);
++
++   nir_pop_loop(b, loop);
++
++   b->cursor = nir_after_phis(head_block);
++   nir_builder_instr_insert(b, &still_phi->instr);
++   nir_builder_instr_insert(b, &a_next_phi->instr);
++   nir_builder_instr_insert(b, &b_next_phi->instr);
++
++   /* The loop condition is a phi and is not loop invariant. */
++   nir_opt_licm(b->shader, NULL);
++   ASSERT_FALSE(nir_opt_licr(b->shader));
++
++   nir_validate_shader(b->shader, NULL);
++}
++
++TEST_F(nir_opt_licr_test, opt_licr_direct_load_invariant)
++{
++   nir_variable *keep_going =
++      nir_variable_create(b->shader, nir_var_shader_temp, glsl_bool_type(),
++                          "keep_going");
++   nir_store_var(b, keep_going, nir_imm_bool(b, true), 0x1);
++   nir_deref_instr *var_deref = nir_build_deref_var(b, keep_going);
++
++   nir_loop *loop = nir_push_loop(b);
++   {
++      nir_def *var_def = nir_load_deref(b, var_deref);
++      nir_if *nif = nir_push_if(b, var_def);
++      nir_push_else(b, nif);
++      nir_jump(b, nir_jump_break);
++      nir_pop_if(b, nif);
++   }
++   nir_pop_loop(b, loop);
++
++   /* The loop condition is a direct load from a variable that is never
++    * written in the loop, so it is loop invariant.
++    */
++   ASSERT_TRUE(nir_opt_licr(b->shader));
++
++   nir_validate_shader(b->shader, NULL);
++}
 diff -urN a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
 --- a/src/panfrost/vulkan/panvk_vX_shader.c
 +++ b/src/panfrost/vulkan/panvk_vX_shader.c
-@@ -465,6 +465,10 @@
+@@ -470,6 +470,10 @@
  
     NIR_PASS(_, nir, nir_opt_copy_prop_vars);
     NIR_PASS(_, nir, nir_opt_combine_stores, nir_var_all);
