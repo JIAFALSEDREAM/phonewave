@@ -1,0 +1,562 @@
+diff -urN a/src/compiler/nir/meson.build b/src/compiler/nir/meson.build
+--- a/src/compiler/nir/meson.build
++++ b/src/compiler/nir/meson.build
+@@ -280,6 +280,7 @@
+   'nir_opt_intrinsics.c',
+   'nir_opt_large_constants.c',
+   'nir_opt_licm.c',
++  'nir_opt_licr.c',
+   'nir_opt_load_skip_helpers.c',
+   'nir_opt_load_store_vectorize.c',
+   'nir_opt_loop.c',
+@@ -456,6 +457,7 @@
+           'tests/opt_if_tests.cpp',
+           'tests/opt_large_constants_tests.cpp',
+           'tests/opt_licm_tests.cpp',
++          'tests/opt_licr_tests.cpp',
+           'tests/opt_loop_tests.cpp',
+           'tests/opt_peephole_select.cpp',
+           'tests/opt_shrink_vectors_tests.cpp',
+diff -urN a/src/compiler/nir/nir.h b/src/compiler/nir/nir.h
+--- a/src/compiler/nir/nir.h
++++ b/src/compiler/nir/nir.h
+@@ -7141,6 +7141,7 @@
+ 
+ bool nir_opt_licm(nir_shader *shader,
+                   nir_opt_licm_filter_cb filter);
++bool nir_opt_licr(nir_shader *shader);
+ bool nir_opt_loop(nir_shader *shader);
+ 
+ bool nir_opt_loop_unroll(nir_shader *shader);
+diff -urN a/src/compiler/nir/nir_opt_licr.c b/src/compiler/nir/nir_opt_licr.c
+--- /dev/null
++++ b/src/compiler/nir/nir_opt_licr.c
+@@ -0,0 +1,210 @@
++/*
++ * Copyright © 2024 Arm Ltd.
++ *
++ * Derived from nir_opt_licm.c which is:
++ * Copyright 2024 Valve Corporation
++ *
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "nir/nir_builder.h"
++#include "nir.h"
++#include "nir_control_flow.h"
++
++static bool
++is_src_loop_invariant(nir_src *src, void *state)
++{
++   nir_loop *loop = state;
++   nir_block *preblock = nir_loop_predecessor_block(loop);
++
++   nir_instr *parent_instr = nir_def_instr(src->ssa);
++
++   /* If the defining instruction is before the loop, it's invariant. */
++   if (parent_instr->block->index <= preblock->index)
++      return true;
++
++   /* If the parent instr is load_const, it's invariant. */
++   if (parent_instr->type == nir_instr_type_load_const)
++      return true;
++
++   /* If the parent instr otherwise is not an intrinsic load deref,
++    * assume it's not invariant. */
++   if (parent_instr->type != nir_instr_type_intrinsic)
++      return false;
++
++   nir_intrinsic_instr *load_intrin = nir_instr_as_intrinsic(parent_instr);
++   if (load_intrin->intrinsic != nir_intrinsic_load_deref)
++      return false;
++
++   /* In the load was not from a variable, assume it's not invariant. */
++   nir_variable *loop_var = nir_intrinsic_get_var(load_intrin, 0);
++   if (!loop_var)
++      return false;
++
++   /* Check if the loop variable has been written to in the loop */
++   nir_foreach_block_in_cf_node(loop_block, &loop->cf_node) {
++      nir_foreach_instr(instr, loop_block) {
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++         nir_intrinsic_instr *store_intrin = nir_instr_as_intrinsic(instr);
++         if (store_intrin->intrinsic != nir_intrinsic_store_deref)
++            continue;
++
++         nir_variable *store_var = nir_intrinsic_get_var(store_intrin, 0);
++         /* If the loop variable was written to in the loop, the src is not
++          * invariant. */
++         if (store_var == loop_var)
++            return false;
++      }
++   }
++
++   /* The loop variable was not written to in the loop, the src is invariant. */
++   return true;
++}
++
++static bool
++is_condition_loop_invariant(nir_instr *cond_instr, nir_loop *loop)
++{
++   switch (cond_instr->type) {
++   case nir_instr_type_load_const:
++   case nir_instr_type_undef:
++      return true;
++
++   case nir_instr_type_intrinsic:
++   case nir_instr_type_alu:
++   case nir_instr_type_tex:
++   case nir_instr_type_deref:
++      return nir_foreach_src(cond_instr, is_src_loop_invariant, loop);
++
++   case nir_instr_type_phi:
++   case nir_instr_type_call:
++   case nir_instr_type_cmat_call:
++   case nir_instr_type_jump:
++   default:
++      return false;
++   }
++}
++
++static bool
++process_cf_list(nir_builder *b, struct exec_list *cf_list);
++
++static bool
++process_loop(nir_builder *b, nir_cf_node *cf_node)
++{
++   bool progress = false;
++   nir_loop *loop;
++
++   switch (cf_node->type) {
++   case nir_cf_node_block:
++      return progress;
++   case nir_cf_node_if: {
++      nir_if *nif = nir_cf_node_as_if(cf_node);
++      progress |= process_cf_list(b, &nif->then_list);
++      progress |= process_cf_list(b, &nif->else_list);
++      return progress;
++   }
++   case nir_cf_node_loop: {
++      loop = nir_cf_node_as_loop(cf_node);
++      assert(!nir_loop_has_continue_construct(loop));
++      progress |= process_cf_list(b, &loop->body);
++      break;
++   }
++   default:
++      UNREACHABLE("unknown cf node type");
++   }
++
++   /* Early out if the loop is not trivial */
++   if (loop->info->complex_loop)
++      return progress;
++
++   if (loop->info->limiting_terminator != NULL)
++      return progress;
++
++   if (!list_is_singular(&loop->info->loop_terminator_list))
++      return progress;
++
++   nir_loop_terminator *terminator =
++      list_first_entry(&loop->info->loop_terminator_list,
++                       nir_loop_terminator, loop_terminator_link);
++
++   if (!is_condition_loop_invariant(terminator->conditional_instr, loop))
++      return progress;
++
++   /* Replace the condition with true/false. */
++   progress = true;
++   b->cursor = nir_before_src(&terminator->nif->condition);
++   nir_def *new_c = NULL;
++   if (terminator->continue_from_then)
++      new_c = nir_imm_false(b);
++   else
++      new_c = nir_imm_true(b);
++   nir_src_rewrite(&terminator->nif->condition, new_c);
++
++   return progress;
++}
++
++static bool
++process_cf_list(nir_builder *b, struct exec_list *cf_list)
++{
++   bool progress = false;
++
++   foreach_list_typed(nir_cf_node, cf_node, node, cf_list) {
++      progress |= process_loop(b, cf_node);
++   }
++
++   return progress;
++}
++
++/**
++ * Loop Invariant Condition Removal (LICR).
++ *
++ * This pass aims to remove loops with loop invariant conditions, as any
++ * condition that evaluates to true will cause infinite execution of the shader.
++ *
++ * This should be enabled after Loop Invariant Code Motion (LICM) as is
++ * increases the chances of finding loop invariant conditions.
++ *
++ * This optimization turns:
++ *
++ *     loop {
++ *        ...
++ *        if (cond) {
++ *        } else {
++ *           break;
++ *        }
++ *     }
++ *
++ * into:
++ *
++ *     loop {
++ *        ...
++ *        if (false) {
++ *        } else {
++ *           break;
++ *        }
++ *     }
++ */
++bool
++nir_opt_licr(nir_shader *shader)
++{
++   bool progress = false;
++
++   bool force_unroll_sampler_indirect =
++      shader->options->force_indirect_unrolling_sampler;
++   nir_variable_mode
++      indirect_mask = shader->options->force_indirect_unrolling;
++
++   nir_foreach_function_impl(impl, shader) {
++      nir_builder b = nir_builder_create(impl);
++
++      nir_metadata_require(impl, nir_metadata_loop_analysis, indirect_mask,
++                           force_unroll_sampler_indirect);
++      nir_metadata_require(impl, nir_metadata_control_flow);
++
++      bool impl_progress = process_cf_list(&b, &impl->body);
++
++      progress |= nir_progress(impl_progress, impl, nir_metadata_control_flow);
++   }
++
++   return progress;
++}
+diff -urN a/src/compiler/nir/tests/opt_licr_tests.cpp b/src/compiler/nir/tests/opt_licr_tests.cpp
+--- /dev/null
++++ b/src/compiler/nir/tests/opt_licr_tests.cpp
+@@ -0,0 +1,300 @@
++/*
++ * Copyright © 2024 Arm Ltd.
++ *
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "nir_test.h"
++
++class nir_opt_licr_test : public nir_test {
++ protected:
++   nir_opt_licr_test();
++};
++
++nir_opt_licr_test::nir_opt_licr_test()
++    : nir_test::nir_test("nir_opt_licr_test")
++{
++}
++
++TEST_F(nir_opt_licr_test, opt_licr_loop_const)
++{
++   nir_loop *loop = nir_push_loop(b);
++   {
++      nir_def *loop_one = nir_imm_int(b, 1);
++      nir_if *nif = nir_push_if(b, loop_one);
++      nir_push_else(b, nif);
++      nir_jump(b, nir_jump_break);
++      nir_pop_if(b, nif);
++   }
++   nir_pop_loop(b, loop);
++
++   /* Constant loop should be optimized. */
++   ASSERT_TRUE(nir_opt_licr(b->shader));
++
++   nir_validate_shader(b->shader, NULL);
++}
++
++TEST_F(nir_opt_licr_test, opt_licr_loop_not_invariant)
++{
++   nir_variable *var_int1 = nir_variable_create(b->shader, nir_var_shader_temp, glsl_int_type(), "var_int1");
++   nir_def *zero_def = nir_imm_int(b, 0);
++   nir_store_var(b, var_int1, zero_def, 0x1);
++
++   nir_loop *loop = nir_push_loop(b);
++   {
++      nir_deref_instr *var_deref = nir_build_deref_var(b, var_int1);
++      nir_def *var_def = nir_load_deref(b, var_deref);
++      nir_def *increment = nir_iadd_imm(b, var_def, 1);
++      nir_store_deref(b, var_deref, increment, 0x1);
++
++      nir_def *ten = nir_imm_int(b, 10);
++      nir_def *cmp_result = nir_ilt(b, var_def, ten);
++      nir_if *nif = nir_push_if(b, cmp_result);
++      nir_push_else(b, nif);
++      nir_jump(b, nir_jump_break);
++      nir_pop_if(b, nif);
++   }
++   nir_pop_loop(b, loop);
++
++   /* Non-invariant loop should not be optimized. */
++   ASSERT_FALSE(nir_opt_licr(b->shader));
++
++   nir_validate_shader(b->shader, NULL);
++}
++
++TEST_F(nir_opt_licr_test, opt_licr_loop_invariant)
++{
++   nir_variable *var_int1 = nir_variable_create(b->shader, nir_var_shader_temp, glsl_int_type(), "var_int1");
++   nir_def *zero_def = nir_imm_int(b, 0);
++   nir_store_var(b, var_int1, zero_def, 0x1);
++
++   nir_loop *loop = nir_push_loop(b);
++   {
++      nir_deref_instr *var_deref = nir_build_deref_var(b, var_int1);
++      nir_def *var_def = nir_load_deref(b, var_deref);
++
++      nir_def *ten = nir_imm_int(b, 10);
++      nir_def *cmp_result = nir_ilt(b, var_def, ten);
++      nir_if *nif = nir_push_if(b, cmp_result);
++      nir_push_else(b, nif);
++      nir_jump(b, nir_jump_break);
++      nir_pop_if(b, nif);
++   }
++   nir_pop_loop(b, loop);
++
++   /* Invariant loop should be optimized. */
++   ASSERT_TRUE(nir_opt_licr(b->shader));
++
++   nir_validate_shader(b->shader, NULL);
++}
++
++TEST_F(nir_opt_licr_test, opt_licr_loop_multiterm)
++{
++   nir_loop *loop = nir_push_loop(b);
++   {
++      nir_def *loop_zero = nir_imm_int(b, 0);
++      nir_if *nif1 = nir_push_if(b, loop_zero);
++      nir_jump(b, nir_jump_break);
++      nir_pop_if(b, nif1);
++
++      nir_def *loop_one = nir_imm_int(b, 1);
++      nir_if *nif2 = nir_push_if(b, loop_one);
++      nir_push_else(b, nif2);
++      nir_jump(b, nir_jump_break);
++      nir_pop_if(b, nif2);
++   }
++   nir_pop_loop(b, loop);
++
++   /* Loops with multiple terminators should be skipped. */
++   ASSERT_FALSE(nir_opt_licr(b->shader));
++
++   nir_validate_shader(b->shader, NULL);
++}
++
++TEST_F(nir_opt_licr_test, opt_licr_loop_complex)
++{
++   nir_loop *loop = nir_push_loop(b);
++   {
++      nir_def *loop_one = nir_imm_int(b, 1);
++      nir_if *nif2 = nir_push_if(b, loop_one);
++      nir_jump(b, nir_jump_break);
++      nir_push_else(b, nif2);
++      nir_jump(b, nir_jump_break);
++      nir_pop_if(b, nif2);
++   }
++   nir_pop_loop(b, loop);
++
++   /* Loops with a complex terminator should be skipped. */
++   ASSERT_FALSE(nir_opt_licr(b->shader));
++
++   nir_validate_shader(b->shader, NULL);
++}
++
++TEST_F(nir_opt_licr_test, opt_licr_inner_invariant)
++{
++   nir_loop *outer_loop;
++   nir_loop *inner_loop;
++
++   nir_variable *var_int1 = nir_variable_create(b->shader, nir_var_shader_temp, glsl_int_type(), "var_int1");
++   nir_def *zero_def = nir_imm_int(b, 0);
++   nir_store_var(b, var_int1, zero_def, 0x1);
++
++   outer_loop = nir_push_loop(b);
++   {
++      nir_deref_instr *ol_var_deref = nir_build_deref_var(b, var_int1);
++      nir_def *ol_var_def = nir_load_deref(b, ol_var_deref);
++      nir_def *ol_increment = nir_iadd_imm(b, ol_var_def, 1);
++      nir_store_deref(b, ol_var_deref, ol_increment, 0x1);
++
++      inner_loop = nir_push_loop(b);
++      {
++         nir_deref_instr *il_var_deref = nir_build_deref_var(b, var_int1);
++         nir_def *il_var_def = nir_load_deref(b, il_var_deref);
++         /* No change of var_int1, invariant condition should be removed. */
++         nir_def *il_ten = nir_imm_int(b, 10);
++         nir_def *cmp_result = nir_ilt(b, il_var_def, il_ten);
++         nir_if *nif = nir_push_if(b, cmp_result);
++         nir_push_else(b, nif);
++         nir_jump(b, nir_jump_break);
++         nir_pop_if(b, nif);
++      }
++      nir_pop_loop(b, inner_loop);
++
++      /* var_int1 is written to in the loop, condition is not invariant. */
++      nir_def *ol_ten = nir_imm_int(b, 10);
++      nir_def *cmp_result = nir_ilt(b, ol_var_def, ol_ten);
++      nir_if *nif = nir_push_if(b, cmp_result);
++      nir_push_else(b, nif);
++      nir_jump(b, nir_jump_break);
++      nir_pop_if(b, nif);
++   }
++   nir_pop_loop(b, outer_loop);
++
++   /* Inner loop should be optimized. */
++   ASSERT_TRUE(nir_opt_licr(b->shader));
++
++   nir_validate_shader(b->shader, NULL);
++}
++
++TEST_F(nir_opt_licr_test, opt_licr_outer_invariant)
++{
++   nir_loop *outer_loop;
++   nir_loop *inner_loop;
++
++   nir_variable *var_int1 = nir_variable_create(b->shader, nir_var_shader_temp, glsl_int_type(), "var_int1");
++   nir_variable *var_int2 = nir_variable_create(b->shader, nir_var_shader_temp, glsl_int_type(), "var_int2");
++   nir_def *zero_def = nir_imm_int(b, 0);
++   nir_store_var(b, var_int1, zero_def, 0x1);
++   nir_store_var(b, var_int2, zero_def, 0x1);
++
++   outer_loop = nir_push_loop(b);
++   {
++      nir_deref_instr *ol_var_deref = nir_build_deref_var(b, var_int1);
++      nir_def *ol_var_def = nir_load_deref(b, ol_var_deref);
++
++      inner_loop = nir_push_loop(b);
++      {
++         nir_deref_instr *il_var_deref = nir_build_deref_var(b, var_int2);
++         nir_def *il_var_def = nir_load_deref(b, il_var_deref);
++         nir_def *il_increment = nir_iadd_imm(b, il_var_def, 1);
++         nir_store_deref(b, il_var_deref, il_increment, 0x1);
++         /* var_int2 is written to in the loop, condition is not invariant. */
++         nir_def *il_ten = nir_imm_int(b, 10);
++         nir_def *cmp_result = nir_ilt(b, il_var_def, il_ten);
++         nir_if *nif = nir_push_if(b, cmp_result);
++         nir_push_else(b, nif);
++         nir_jump(b, nir_jump_break);
++         nir_pop_if(b, nif);
++      }
++      nir_pop_loop(b, inner_loop);
++
++      /* No change of var_int1, invariant condition should be removed. */
++      nir_def *ol_ten = nir_imm_int(b, 10);
++      nir_def *cmp_result = nir_ilt(b, ol_var_def, ol_ten);
++      nir_if *nif = nir_push_if(b, cmp_result);
++      nir_push_else(b, nif);
++      nir_jump(b, nir_jump_break);
++      nir_pop_if(b, nif);
++   }
++   nir_pop_loop(b, outer_loop);
++
++   /* Outer loop should be optimized. */
++   ASSERT_TRUE(nir_opt_licr(b->shader));
++
++   nir_validate_shader(b->shader, NULL);
++}
++
++TEST_F(nir_opt_licr_test, opt_licr_inner_increment)
++{
++   nir_loop *outer_loop;
++   nir_loop *inner_loop;
++
++   nir_variable *var_int1 = nir_variable_create(b->shader, nir_var_shader_temp, glsl_int_type(), "var_int1");
++   nir_def *zero_def = nir_imm_int(b, 0);
++   nir_store_var(b, var_int1, zero_def, 0x1);
++
++   outer_loop = nir_push_loop(b);
++   {
++      nir_deref_instr *ol_var_deref = nir_build_deref_var(b, var_int1);
++      nir_def *ol_var_def = nir_load_deref(b, ol_var_deref);
++
++      inner_loop = nir_push_loop(b);
++      {
++         nir_deref_instr *il_var_deref = nir_build_deref_var(b, var_int1);
++         nir_def *il_var_def = nir_load_deref(b, il_var_deref);
++         nir_def *il_increment = nir_iadd_imm(b, il_var_def, 1);
++         nir_store_deref(b, il_var_deref, il_increment, 0x1);
++         /* var_int1 is written to in the loop, condition is not invariant. */
++         nir_def *il_ten = nir_imm_int(b, 10);
++         nir_def *cmp_result = nir_ilt(b, il_var_def, il_ten);
++         nir_if *nif = nir_push_if(b, cmp_result);
++         nir_push_else(b, nif);
++         nir_jump(b, nir_jump_break);
++         nir_pop_if(b, nif);
++      }
++      nir_pop_loop(b, inner_loop);
++
++      /* var_int1 is written to in the inner loop, condition is not invariant. */
++      nir_def *ol_ten = nir_imm_int(b, 10);
++      nir_def *cmp_result = nir_ilt(b, ol_var_def, ol_ten);
++      nir_if *nif = nir_push_if(b, cmp_result);
++      nir_push_else(b, nif);
++      nir_jump(b, nir_jump_break);
++      nir_pop_if(b, nif);
++   }
++   nir_pop_loop(b, outer_loop);
++
++   /* No loops should be optimized. */
++   ASSERT_FALSE(nir_opt_licr(b->shader));
++
++   nir_validate_shader(b->shader, NULL);
++}
++
++TEST_F(nir_opt_licr_test, opt_licr_invariant_used_condition)
++{
++   nir_def *global_one = nir_imm_int(b, 1);
++   nir_variable *var_int1 = nir_variable_create(b->shader, nir_var_shader_temp, glsl_int_type(), "var_int1");
++
++   nir_loop *loop = nir_push_loop(b);
++   {
++      /* Irrelevant nif that reads global_one */
++      nir_def *loop_inot = nir_inot(b, global_one);
++      nir_if *inot_nif = nir_push_if(b, loop_inot);
++      nir_push_else(b, inot_nif);
++      nir_def *three_def = nir_imm_int(b, 3);
++      nir_store_var(b, var_int1, three_def, 0x1);
++      nir_pop_if(b, inot_nif);
++
++      /* Loop invariant condition that reads global_one. */
++      nir_if *loop_nif = nir_push_if(b, global_one);
++      nir_push_else(b, loop_nif);
++      nir_jump(b, nir_jump_break);
++      nir_pop_if(b, loop_nif);
++   }
++   nir_pop_loop(b, loop);
++
++   /* Invariant loop should be optimized. */
++   ASSERT_TRUE(nir_opt_licr(b->shader));
++
++   nir_validate_shader(b->shader, NULL);
++}
+diff -urN a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -465,6 +465,10 @@
+ 
+    NIR_PASS(_, nir, nir_opt_copy_prop_vars);
+    NIR_PASS(_, nir, nir_opt_combine_stores, nir_var_all);
++   if (nir->info.stage == MESA_SHADER_VERTEX) {
++      NIR_PASS(_, nir, nir_opt_licm, NULL);
++      NIR_PASS(_, nir, nir_opt_licr);
++   }
+    NIR_PASS(_, nir, nir_opt_loop);
+ 
+    NIR_PASS(_, nir, nir_opt_barrier_modes);

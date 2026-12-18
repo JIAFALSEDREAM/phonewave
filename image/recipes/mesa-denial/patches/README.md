@@ -60,6 +60,13 @@ edit the list, raise `pkgrel` and run `image/pack mesa-denial`.
   otherwise not presented. Without it, a wait on the second of two swapchains
   in the headless Weston kiosk session times out.
 
+- `panvk-nir-licr-dowhile-trap.patch` adds a NIR loop invariant condition
+  removal pass and enables LICM/LICR for PanVK vertex shaders. Valhall IDVS
+  may spawn vertex invocations for non-existing vertices; if such an
+  invocation reads a zero vertex attribute, the dynamic do-while trap test can
+  loop forever. An invariant sole loop terminator is forced to its terminating
+  value so the extra invocation finishes instead of hanging the GPU.
+
 ## Chasing GPU faults
 
 A devcoredump watcher keeps every fault, not just the first:
